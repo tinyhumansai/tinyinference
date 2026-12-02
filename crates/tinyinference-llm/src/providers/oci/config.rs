@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::OciNativeModel;
 use super::auth::{OciAuth, ResolvedAuth};
+use super::schema;
 use super::signer::OciRequestSigner;
 use crate::model::ChatModel;
 use crate::providers::openai::{AuthStyle, OpenAiModel};
@@ -165,9 +166,16 @@ pub fn build_oci_model(config: OciConfig) -> Result<Arc<dyn ChatModel<()>>> {
         "building oci model"
     );
     match config.transport {
-        OciTransport::OpenAiCompat { base } => Ok(Arc::new(openai_compat_model(
-            &config, &endpoint, base, resolved,
-        ))),
+        OciTransport::OpenAiCompat { base } => {
+            let model = openai_compat_model(&config, &endpoint, base, resolved);
+            // Gemini rejects the list-valued `type` the OpenAI adapter sends
+            // verbatim; see `schema.rs`.
+            if schema::is_google_model(&config.model) {
+                Ok(Arc::new(schema::GeminiSchemaModel::new(model)))
+            } else {
+                Ok(Arc::new(model))
+            }
+        }
         OciTransport::Native { api_format } => {
             let compartment_id = config
                 .compartment_id

@@ -25,6 +25,7 @@ mod config_file;
 mod principals;
 mod request;
 mod response;
+mod schema;
 mod signer;
 mod stream;
 

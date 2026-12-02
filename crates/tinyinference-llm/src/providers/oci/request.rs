@@ -218,15 +218,22 @@ fn generic_request(request: &ModelRequest, model_id: &str) -> Value {
         body.insert("stop".into(), json!(request.stop_sequences));
     }
     if !request.tools.is_empty() {
+        // Gemini rejects a list-valued `type`; see `schema.rs`.
+        let google = super::schema::is_google_model(model_id);
         let tools: Vec<Value> = request
             .tools
             .iter()
             .map(|tool| {
+                let parameters = if google {
+                    super::schema::gemini_tool_parameters(&tool.parameters)
+                } else {
+                    tool.parameters.clone()
+                };
                 json!({
                     "type": "FUNCTION",
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": tool.parameters,
+                    "parameters": parameters,
                 })
             })
             .collect();

@@ -1,0 +1,232 @@
+//! Tool-schema adjustments for Google models served by OCI Generative AI.
+//!
+//! OCI forwards a tool's JSON schema to Gemini as-is, and Gemini's schema
+//! dialect has no list-valued `type`: `{"type": ["string", "null"]}` (what a
+//! JSON-schema generator emits for an optional field) is answered with
+//! `HTTP 400 Invalid JSON payload received. Unknown name "type" ... Proto
+//! field is not repeating, cannot start list`. OpenAI, Meta and xAI models on
+//! the same endpoint accept the list form, so the rewrite is applied only when
+//! the model id names a Google model.
+
+use async_trait::async_trait;
+use serde_json::{Map, Value, json};
+
+use crate::Result;
+use crate::model::{
+    ChatModel, DeferredHandle, DeferredStatus, InputModality, InputSource, ModelProfile,
+    ModelRequest, ModelResponse, ModelStream,
+};
+
+/// Whether `model_id` names a Google model in OCI's `<vendor>.<model>` scheme.
+pub(super) fn is_google_model(model_id: &str) -> bool {
+    model_id.starts_with("google.")
+}
+
+/// Rewrites every list-valued `type` in `schema` into a form Gemini accepts.
+///
+/// * `["T", "null"]` becomes `"type": "T", "nullable": true`.
+/// * `["T", "U", ...]` becomes `anyOf: [{"type": "T"}, {"type": "U"}, ...]`
+///   (plus `nullable` when `"null"` was listed). Gemini allows only a
+///   description next to `anyOf`, so each other keyword moves into the
+///   variant it constrains (`minimum` to the numeric one, `items` to the
+///   array one, and so on) and `enum` is split by value type. When the
+///   schema already carries an `anyOf`, the type list is dropped instead,
+///   because Gemini refuses `type` next to `anyOf`.
+///
+/// A schema with no list-valued `type` is returned unchanged.
+pub(super) fn gemini_tool_parameters(schema: &Value) -> Value {
+    let mut out = schema.clone();
+    rewrite(&mut out, false);
+    out
+}
+
+/// Applies [`gemini_tool_parameters`] to every tool of `request` in place.
+pub(super) fn rewrite_request_tools(request: &mut ModelRequest) {
+    for tool in &mut request.tools {
+        tool.parameters = gemini_tool_parameters(&tool.parameters);
+    }
+}
+
+/// `in_properties` is true while `value` is a `properties` map, whose keys are
+/// field names (a field may itself be called `type`), not schema keywords.
+fn rewrite(value: &mut Value, in_properties: bool) {
+    match value {
+        Value::Object(map) => {
+            if !in_properties {
+                collapse_type_list(map);
+            }
+            for (key, child) in map.iter_mut() {
+                rewrite(child, !in_properties && key == "properties");
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                rewrite(item, false);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collapse_type_list(map: &mut Map<String, Value>) {
+    let Some(Value::Array(listed)) = map.get("type") else {
+        return;
+    };
+    let names: Vec<String> = listed
+        .iter()
+        .filter_map(|entry| entry.as_str().map(str::to_string))
+        .collect();
+    let nullable = names.iter().any(|name| name == "null");
+    let mut concrete: Vec<String> = names.into_iter().filter(|name| name != "null").collect();
+    concrete.dedup();
+
+    match concrete.len() {
+        0 => {
+            map.insert("type".into(), json!("null"));
+            return;
+        }
+        1 => {
+            map.insert("type".into(), json!(concrete[0]));
+        }
+        _ if map.contains_key("anyOf") => {
+            // Gemini refuses `type` next to `anyOf`, and the alternatives
+            // already present are the narrower statement, so they stay.
+            map.remove("type");
+        }
+        _ => {
+            // Gemini allows nothing but a description next to `anyOf`, so
+            // every other keyword moves into the variant it constrains.
+            let mut taken = Map::new();
+            let keys: Vec<String> = map
+                .keys()
+                .filter(|key| !KEPT_BESIDE_ANY_OF.contains(&key.as_str()))
+                .cloned()
+                .collect();
+            for key in keys {
+                if let Some(value) = map.remove(&key) {
+                    taken.insert(key, value);
+                }
+            }
+            let variants: Vec<Value> = concrete
+                .iter()
+                .map(|name| {
+                    let mut variant = Map::new();
+                    variant.insert("type".into(), json!(name));
+                    for (key, value) in &taken {
+                        if key == "enum" {
+                            if let Some(values) = enum_values_of(value, name) {
+                                variant.insert(key.clone(), values);
+                            }
+                        } else if keyword_applies_to(key, name) {
+                            variant.insert(key.clone(), value.clone());
+                        }
+                    }
+                    Value::Object(variant)
+                })
+                .collect();
+            map.insert("anyOf".into(), Value::Array(variants));
+        }
+    }
+    if nullable {
+        map.insert("nullable".into(), json!(true));
+    }
+}
+
+/// Keywords Gemini accepts next to `anyOf`.
+const KEPT_BESIDE_ANY_OF: &[&str] = &["description", "title", "nullable"];
+
+/// Whether JSON-schema keyword `key` constrains values of type `type_name`.
+/// A keyword that belongs to no listed type is dropped by the caller.
+fn keyword_applies_to(key: &str, type_name: &str) -> bool {
+    match key {
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => {
+            matches!(type_name, "integer" | "number")
+        }
+        "minLength" | "maxLength" | "pattern" | "format" => type_name == "string",
+        "items" | "minItems" | "maxItems" | "uniqueItems" | "prefixItems" => type_name == "array",
+        "properties"
+        | "required"
+        | "additionalProperties"
+        | "minProperties"
+        | "maxProperties"
+        | "propertyNames" => type_name == "object",
+        _ => false,
+    }
+}
+
+/// The members of an `enum` list that are values of `type_name`, if any.
+fn enum_values_of(values: &Value, type_name: &str) -> Option<Value> {
+    let kept: Vec<Value> = values
+        .as_array()?
+        .iter()
+        .filter(|value| match type_name {
+            "string" => value.is_string(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "boolean" => value.is_boolean(),
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    (!kept.is_empty()).then_some(Value::Array(kept))
+}
+
+/// A chat model whose tool schemas are rewritten for Gemini before each call.
+///
+/// Wraps the OpenAI-compatible transport, which sends `tool.parameters`
+/// verbatim; everything else is delegated unchanged.
+pub(super) struct GeminiSchemaModel<M> {
+    inner: M,
+}
+
+impl<M> GeminiSchemaModel<M> {
+    pub(super) fn new(inner: M) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl<State: Send + Sync, M: ChatModel<State>> ChatModel<State> for GeminiSchemaModel<M> {
+    fn profile(&self) -> Option<&ModelProfile> {
+        self.inner.profile()
+    }
+
+    fn supports_input(
+        &self,
+        modality: InputModality,
+        mime_type: &str,
+        source: InputSource,
+    ) -> bool {
+        self.inner.supports_input(modality, mime_type, source)
+    }
+
+    fn cache_identity(&self) -> Option<String> {
+        self.inner.cache_identity()
+    }
+
+    fn tracks_physical_attempts(&self) -> bool {
+        self.inner.tracks_physical_attempts()
+    }
+
+    fn has_pre_invocation_admission_gate(&self) -> bool {
+        self.inner.has_pre_invocation_admission_gate()
+    }
+
+    async fn invoke(&self, state: &State, mut request: ModelRequest) -> Result<ModelResponse> {
+        rewrite_request_tools(&mut request);
+        self.inner.invoke(state, request).await
+    }
+
+    async fn stream(&self, state: &State, mut request: ModelRequest) -> Result<ModelStream> {
+        rewrite_request_tools(&mut request);
+        self.inner.stream(state, request).await
+    }
+
+    async fn fetch_deferred(&self, handle: &DeferredHandle) -> Result<DeferredStatus> {
+        self.inner.fetch_deferred(handle).await
+    }
+}
+
+#[cfg(test)]
+#[path = "schema_tests.rs"]
+mod tests;
