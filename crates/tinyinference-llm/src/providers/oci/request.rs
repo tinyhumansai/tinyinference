@@ -408,30 +408,26 @@ fn cohere_request(request: &ModelRequest) -> Result<Value> {
         body.insert("toolResults".into(), Value::Array(tool_results));
     }
     // `CohereChatRequest` has no tool-choice field. `None` is enforced by
-    // withholding the tools. `Required` and a named tool promise a call that
-    // this format cannot force, and a turn that returns tool results must
-    // keep the declared tools, so `None` cannot be enforced there either:
-    // those are refused before anything is sent.
-    let tools: Vec<Value> = if request.tools.is_empty() {
-        Vec::new()
-    } else {
-        match &request.tool_choice {
-            ToolChoice::Auto => request.tools.iter().map(cohere_tool).collect(),
-            ToolChoice::None if !returns_results => Vec::new(),
-            ToolChoice::None => {
-                return Err(Error::Unsupported(
-                    "OCI COHERE chat has no tool-choice field, so `ToolChoice::None` cannot be \
-                     enforced on a turn that returns tool results"
-                        .to_string(),
-                ));
-            }
-            ToolChoice::Required | ToolChoice::Tool(_) => {
-                return Err(Error::Unsupported(
-                    "OCI COHERE chat has no tool-choice field, so a tool call cannot be \
-                     forced; use `ToolChoice::Auto`"
-                        .to_string(),
-                ));
-            }
+    // sending no tools. `Required` and a named tool promise a call that this
+    // format cannot force, with or without declared tools, and a turn that
+    // returns tool results must keep the declared tools, so `None` cannot be
+    // enforced there: those are refused before anything is sent.
+    let tools: Vec<Value> = match &request.tool_choice {
+        ToolChoice::Auto => request.tools.iter().map(cohere_tool).collect(),
+        ToolChoice::None if returns_results && !request.tools.is_empty() => {
+            return Err(Error::Unsupported(
+                "OCI COHERE chat has no tool-choice field, so `ToolChoice::None` cannot be \
+                 enforced on a turn that returns tool results"
+                    .to_string(),
+            ));
+        }
+        ToolChoice::None => Vec::new(),
+        ToolChoice::Required | ToolChoice::Tool(_) => {
+            return Err(Error::Unsupported(
+                "OCI COHERE chat has no tool-choice field, so a tool call cannot be \
+                 forced; use `ToolChoice::Auto`"
+                    .to_string(),
+            ));
         }
     };
     if !tools.is_empty() {

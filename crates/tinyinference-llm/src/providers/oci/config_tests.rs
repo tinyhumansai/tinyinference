@@ -207,6 +207,55 @@ fn native(auth: OciAuth, format: OciApiFormat) -> OciNativeModel {
     )
 }
 
+#[tokio::test]
+async fn cohere_invoke_and_stream_refuse_an_unenforceable_tool_choice() {
+    use crate::model::{ChatModel, ToolChoice};
+    use crate::tool::ToolSchema;
+
+    // The endpoint is unreachable, so `Unsupported` can only come from the
+    // check that runs before anything is sent. The network guard is
+    // process-wide and its own tests flip it, so a call that lands while it
+    // is denied is repeated instead of touching the guard from here.
+    fn denied<T>(result: &crate::Result<T>) -> bool {
+        matches!(result, Err(crate::Error::Validation(reason)) if reason.contains("network-backed"))
+    }
+    let model = native(api_key(), OciApiFormat::Cohere);
+    let tool = ToolSchema::new(
+        "get_weather",
+        "Weather",
+        serde_json::json!({"type": "object"}),
+    );
+    for (choice, tools) in [
+        (ToolChoice::Required, vec![tool.clone()]),
+        (ToolChoice::Tool("get_weather".into()), vec![tool.clone()]),
+        (ToolChoice::Required, vec![]),
+        (ToolChoice::Tool("get_weather".into()), vec![]),
+    ] {
+        let mut request = ModelRequest::new(vec![Message::user("hi")]);
+        request.tools = tools;
+        request.tool_choice = choice;
+        let invoked = loop {
+            let result = ChatModel::<()>::invoke(&model, &(), request.clone()).await;
+            if !denied(&result) {
+                break result;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(
+            matches!(invoked, Err(crate::Error::Unsupported(_))),
+            "{invoked:?}"
+        );
+        let streamed = loop {
+            let result = ChatModel::<()>::stream(&model, &(), request.clone()).await;
+            if !denied(&result) {
+                break result;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(matches!(streamed, Err(crate::Error::Unsupported(_))));
+    }
+}
+
 #[test]
 fn native_bearer_request_carries_the_key_and_no_signature() {
     let model = native(api_key(), OciApiFormat::Generic);

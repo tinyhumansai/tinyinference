@@ -121,6 +121,19 @@ fn any_of_with_no_alternative_in_the_type_list_is_refused() {
 }
 
 #[test]
+fn boolean_alternatives_are_intersected_with_the_type_list() {
+    // `true` allows anything, so it narrows to the outer list; `false`
+    // allows nothing and is dropped.
+    let schema = json!({ "type": ["string", "number"], "anyOf": [true, false] });
+    assert_eq!(
+        gemini_tool_parameters(&schema).unwrap(),
+        json!({ "anyOf": [{ "anyOf": [{ "type": "string" }, { "type": "number" }] }] })
+    );
+    let schema = json!({ "type": ["string", "number"], "anyOf": [false] });
+    assert!(refusal(&schema).contains("anyOf"));
+}
+
+#[test]
 fn a_single_type_list_beside_any_of_moves_into_the_alternatives() {
     let schema = json!({
         "type": ["string", "null"],

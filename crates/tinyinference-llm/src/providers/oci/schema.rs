@@ -171,10 +171,16 @@ fn collapse_type_list(map: &mut Map<String, Value>) -> Result<()> {
 /// Restricts one `anyOf` alternative to the outer type list (`concrete`, plus
 /// `null` when `nullable`). `None` means the alternative allows none of the
 /// listed types and can never match; an alternative with no `type` of its own
-/// takes the whole list.
+/// (including the boolean schema `true`) takes the whole list.
 fn narrow_alternative(alternative: &Value, concrete: &[String], nullable: bool) -> Option<Value> {
-    let Value::Object(fields) = alternative else {
-        return Some(alternative.clone());
+    // A boolean schema: `true` allows anything, so within the outer list it
+    // is the list itself; `false` (or anything that is not a schema) allows
+    // nothing.
+    let unconstrained = Map::new();
+    let fields = match alternative {
+        Value::Object(fields) => fields,
+        Value::Bool(true) => &unconstrained,
+        _ => return None,
     };
     let listed = |name: &str| concrete.iter().any(|allowed| allowed == name);
     let own: Vec<&str> = match fields.get("type") {

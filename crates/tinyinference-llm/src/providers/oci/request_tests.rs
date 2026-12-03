@@ -386,6 +386,17 @@ fn cohere_refuses_a_tool_choice_it_cannot_enforce() {
         assert!(refused(&request, streaming));
     }
 
+    // Without declared tools a call still cannot be forced.
+    let mut bare = ModelRequest::new(vec![Message::user("x")]);
+    for streaming in [false, true] {
+        bare.tool_choice = ToolChoice::Required;
+        assert!(refused(&bare, streaming));
+        bare.tool_choice = ToolChoice::Tool("get_weather".into());
+        assert!(refused(&bare, streaming));
+        bare.tool_choice = ToolChoice::None;
+        assert!(!refused(&bare, streaming));
+    }
+
     // The GENERIC format carries the policy, so nothing is refused there.
     request.tool_choice = ToolChoice::Required;
     let body = details(
