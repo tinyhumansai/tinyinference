@@ -298,16 +298,22 @@ fn cohere_request(request: &ModelRequest) -> Value {
     let mut known_calls: Vec<(String, String, Value)> = Vec::new();
     let mut message = String::new();
 
-    let count = request.messages.len();
+    // `Custom` records are never sent, so they must not shift the positions
+    // the mapping below depends on.
+    let messages: Vec<&Message> = request
+        .messages
+        .iter()
+        .filter(|entry| !matches!(entry, Message::Custom(_)))
+        .collect();
+    let count = messages.len();
     // The trailing run of Tool messages become `toolResults`; the final user
     // message (when last) becomes `message`; everything else is history.
     let mut trailing_tools_start = count;
-    while trailing_tools_start > 0
-        && matches!(request.messages[trailing_tools_start - 1], Message::Tool(_))
+    while trailing_tools_start > 0 && matches!(messages[trailing_tools_start - 1], Message::Tool(_))
     {
         trailing_tools_start -= 1;
     }
-    for (index, entry) in request.messages.iter().enumerate() {
+    for (index, entry) in messages.into_iter().enumerate() {
         match entry {
             Message::System(m) => preamble.push(plain_text(&m.content)),
             Message::User(m) => {
@@ -334,8 +340,12 @@ fn cohere_request(request: &ModelRequest) -> Value {
                 history.push(value);
             }
             Message::Tool(m) => {
+                // Cohere call ids are synthesized per response (`call_0`,
+                // ...), so a later turn reuses them: the nearest preceding
+                // call is the one this result answers.
                 let (name, parameters) = known_calls
                     .iter()
+                    .rev()
                     .find(|(id, _, _)| *id == m.tool_call_id)
                     .map(|(_, name, args)| (name.clone(), args.clone()))
                     .unwrap_or_else(|| (m.tool_call_id.clone(), json!({})));
@@ -361,14 +371,27 @@ fn cohere_request(request: &ModelRequest) -> Value {
     if !preamble.is_empty() {
         body.insert("preambleOverride".into(), json!(preamble.join("\n\n")));
     }
+    let narrow = tool_results.is_empty();
     if !tool_results.is_empty() {
         body.insert("toolResults".into(), Value::Array(tool_results));
     }
-    if !request.tools.is_empty() {
-        body.insert(
-            "tools".into(),
-            Value::Array(request.tools.iter().map(cohere_tool).collect()),
-        );
+    // `CohereChatRequest` has no tool-choice field, so the policy is applied
+    // to the tool list: `None` withholds the tools and a named choice offers
+    // only that tool. `Required` cannot be forced and is sent like `Auto`.
+    // A turn that returns tool results keeps the full list, because those
+    // results refer to the declared tools.
+    let tools: Vec<Value> = match &request.tool_choice {
+        ToolChoice::None if narrow => Vec::new(),
+        ToolChoice::Tool(name) if narrow => request
+            .tools
+            .iter()
+            .filter(|tool| tool.name == *name)
+            .map(cohere_tool)
+            .collect(),
+        _ => request.tools.iter().map(cohere_tool).collect(),
+    };
+    if !tools.is_empty() {
+        body.insert("tools".into(), Value::Array(tools));
     }
     if let Some(max_tokens) = request.max_tokens {
         body.insert("maxTokens".into(), json!(max_tokens));

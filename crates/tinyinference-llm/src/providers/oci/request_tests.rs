@@ -1,5 +1,5 @@
 use super::*;
-use crate::message::{AssistantMessage, ImageRef};
+use crate::message::{AssistantMessage, CustomMessage, ImageRef};
 use crate::tool::{ToolCall, ToolSchema};
 
 fn weather_tool() -> ToolSchema {
@@ -252,6 +252,103 @@ fn cohere_trailing_tool_messages_become_tool_results() {
         chat["chatHistory"][1]["toolCalls"][0]["name"],
         "get_weather"
     );
+}
+
+fn custom_record() -> Message {
+    Message::Custom(CustomMessage {
+        kind: "label".into(),
+        payload: json!({"name": "checkpoint"}),
+        display: None,
+    })
+}
+
+#[test]
+fn cohere_ignores_custom_records_when_placing_messages() {
+    let request = ModelRequest::new(vec![Message::user("hi"), custom_record()]);
+    let chat =
+        &details(&request, &OciServing::OnDemand, OciApiFormat::Cohere, false)["chatRequest"];
+    assert_eq!(chat["message"], "hi");
+    assert!(chat.get("chatHistory").is_none());
+
+    let request = ModelRequest::new(vec![
+        Message::user("weather?"),
+        assistant_with_call(),
+        Message::tool("call_1", "sunny"),
+        custom_record(),
+    ]);
+    let chat =
+        &details(&request, &OciServing::OnDemand, OciApiFormat::Cohere, false)["chatRequest"];
+    assert_eq!(chat["toolResults"][0]["outputs"][0]["output"], "sunny");
+    assert_eq!(chat["chatHistory"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn cohere_tool_result_uses_the_nearest_call_with_a_reused_id() {
+    let call = |city: &str| {
+        Message::Assistant(AssistantMessage {
+            id: None,
+            content: vec![],
+            tool_calls: vec![ToolCall::new(
+                "call_0",
+                "get_weather",
+                json!({"city": city}),
+            )],
+            usage: None,
+            origin: None,
+        })
+    };
+    let request = ModelRequest::new(vec![
+        Message::user("Rome?"),
+        call("Rome"),
+        Message::tool("call_0", "sunny"),
+        Message::assistant("Sunny in Rome."),
+        Message::user("Paris?"),
+        call("Paris"),
+        Message::tool("call_0", "rain"),
+    ]);
+    let chat =
+        &details(&request, &OciServing::OnDemand, OciApiFormat::Cohere, false)["chatRequest"];
+    assert_eq!(
+        chat["toolResults"],
+        json!([{
+            "call": {"name": "get_weather", "parameters": {"city": "Paris"}},
+            "outputs": [{"output": "rain"}]
+        }])
+    );
+    assert_eq!(
+        chat["chatHistory"][2]["toolResults"][0]["call"]["parameters"],
+        json!({"city": "Rome"})
+    );
+}
+
+#[test]
+fn cohere_applies_tool_choice_to_the_tool_list() {
+    let other = ToolSchema::new("get_time", "Look up time", json!({"type": "object"}));
+    let mut request = ModelRequest::new(vec![Message::user("x")]);
+    request.tools = vec![weather_tool(), other];
+    let names = |request: &ModelRequest| -> Vec<String> {
+        details(request, &OciServing::OnDemand, OciApiFormat::Cohere, false)["chatRequest"]["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|tool| tool["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(names(&request), vec!["get_weather", "get_time"]);
+    request.tool_choice = ToolChoice::Required;
+    assert_eq!(names(&request), vec!["get_weather", "get_time"]);
+    request.tool_choice = ToolChoice::Tool("get_time".into());
+    assert_eq!(names(&request), vec!["get_time"]);
+    request.tool_choice = ToolChoice::None;
+    assert!(names(&request).is_empty());
+
+    // Tool results refer to the declared tools, so that turn keeps them.
+    request.messages = vec![
+        Message::user("weather?"),
+        assistant_with_call(),
+        Message::tool("call_1", "sunny"),
+    ];
+    assert_eq!(names(&request), vec!["get_weather", "get_time"]);
 }
 
 #[test]
