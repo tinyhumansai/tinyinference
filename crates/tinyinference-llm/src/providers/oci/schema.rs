@@ -29,9 +29,14 @@ pub(super) fn is_google_model(model_id: &str) -> bool {
 ///   (plus `nullable` when `"null"` was listed). Gemini allows only a
 ///   description next to `anyOf`, so each other keyword moves into the
 ///   variant it constrains (`minimum` to the numeric one, `items` to the
-///   array one, and so on) and `enum` is split by value type. When the
-///   schema already carries an `anyOf`, the type list is dropped instead,
-///   because Gemini refuses `type` next to `anyOf`.
+///   array one, and so on) and `enum` is split by value type; a type with no
+///   `enum` member gets no variant. When the schema already carries an
+///   `anyOf`, Gemini refuses `type` next to it, so the type list moves into
+///   the alternatives: each keeps only the types the list also allows.
+///
+/// A schema no value satisfies (no alternative fits the type list, or no
+/// `enum` member has a listed type) has no faithful form here; its
+/// alternatives or variants are then left unrestricted.
 ///
 /// A schema with no list-valued `type` is returned unchanged.
 pub(super) fn gemini_tool_parameters(schema: &Value) -> Value {
@@ -89,9 +94,19 @@ fn collapse_type_list(map: &mut Map<String, Value>) {
             map.insert("type".into(), json!(concrete[0]));
         }
         _ if map.contains_key("anyOf") => {
-            // Gemini refuses `type` next to `anyOf`, and the alternatives
-            // already present are the narrower statement, so they stay.
+            // Gemini refuses `type` next to `anyOf`, so the list moves into
+            // the alternatives, which then also carry the nullability.
             map.remove("type");
+            if let Some(Value::Array(alternatives)) = map.get_mut("anyOf") {
+                let narrowed: Vec<Value> = alternatives
+                    .iter()
+                    .filter_map(|alternative| narrow_alternative(alternative, &concrete, nullable))
+                    .collect();
+                if !narrowed.is_empty() {
+                    *alternatives = narrowed;
+                }
+            }
+            return;
         }
         _ => {
             // Gemini allows nothing but a description next to `anyOf`, so
@@ -107,29 +122,87 @@ fn collapse_type_list(map: &mut Map<String, Value>) {
                     taken.insert(key, value);
                 }
             }
-            let variants: Vec<Value> = concrete
-                .iter()
-                .map(|name| {
-                    let mut variant = Map::new();
-                    variant.insert("type".into(), json!(name));
-                    for (key, value) in &taken {
-                        if key == "enum" {
-                            if let Some(values) = enum_values_of(value, name) {
-                                variant.insert(key.clone(), values);
+            // With an `enum`, a type none of its members has admits no
+            // value, so it gets no variant.
+            let variants_for = |strict: bool| -> Vec<Value> {
+                concrete
+                    .iter()
+                    .filter_map(|name| {
+                        let mut variant = Map::new();
+                        variant.insert("type".into(), json!(name));
+                        for (key, value) in &taken {
+                            if key == "enum" {
+                                match enum_values_of(value, name) {
+                                    Some(values) => {
+                                        variant.insert(key.clone(), values);
+                                    }
+                                    None if strict => return None,
+                                    None => {}
+                                }
+                            } else if keyword_applies_to(key, name) {
+                                variant.insert(key.clone(), value.clone());
                             }
-                        } else if keyword_applies_to(key, name) {
-                            variant.insert(key.clone(), value.clone());
                         }
-                    }
-                    Value::Object(variant)
-                })
-                .collect();
+                        Some(Value::Object(variant))
+                    })
+                    .collect()
+            };
+            let mut variants = variants_for(true);
+            if variants.is_empty() {
+                variants = variants_for(false);
+            }
             map.insert("anyOf".into(), Value::Array(variants));
         }
     }
     if nullable {
         map.insert("nullable".into(), json!(true));
     }
+}
+
+/// Restricts one `anyOf` alternative to the outer type list (`concrete`, plus
+/// `null` when `nullable`). `None` means the alternative allows none of the
+/// listed types and can never match; an alternative with no `type` of its own
+/// takes the whole list.
+fn narrow_alternative(alternative: &Value, concrete: &[String], nullable: bool) -> Option<Value> {
+    let Value::Object(fields) = alternative else {
+        return Some(alternative.clone());
+    };
+    let listed = |name: &str| concrete.iter().any(|allowed| allowed == name);
+    let own: Vec<&str> = match fields.get("type") {
+        None => concrete
+            .iter()
+            .map(String::as_str)
+            .chain(nullable.then_some("null"))
+            .collect(),
+        Some(Value::String(name)) => vec![name.as_str()],
+        Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect(),
+        Some(_) => return Some(alternative.clone()),
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    for name in own {
+        let name = match name {
+            "null" if nullable => "null",
+            "null" => continue,
+            // Every integer is a number, so the two meet at `integer`.
+            "number" if !listed("number") && listed("integer") => "integer",
+            "integer" if listed("number") => "integer",
+            name if listed(name) => name,
+            _ => continue,
+        };
+        if !kept.contains(&name) {
+            kept.push(name);
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let mut fields = fields.clone();
+    let narrowed = match kept.as_slice() {
+        [single] => json!(single),
+        several => json!(several),
+    };
+    fields.insert("type".into(), narrowed);
+    Some(Value::Object(fields))
 }
 
 /// Keywords Gemini accepts next to `anyOf`.
@@ -164,6 +237,8 @@ fn enum_values_of(values: &Value, type_name: &str) -> Option<Value> {
             "integer" => value.is_i64() || value.is_u64(),
             "number" => value.is_number(),
             "boolean" => value.is_boolean(),
+            "array" => value.is_array(),
+            "object" => value.is_object(),
             _ => false,
         })
         .cloned()

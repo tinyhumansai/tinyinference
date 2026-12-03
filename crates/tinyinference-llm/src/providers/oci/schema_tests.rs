@@ -126,10 +126,74 @@ fn keywords_beside_a_type_list_move_into_the_variant_they_constrain() {
         json!({
             "anyOf": [
                 { "type": "integer", "minimum": 1, "enum": [1] },
-                { "type": "array", "items": { "type": "integer", "minimum": 1 } },
                 { "type": "string", "enum": ["all"] }
             ],
             "description": "Complete step N, or several."
         })
+    );
+}
+
+#[test]
+fn a_type_with_no_enum_member_gets_no_variant() {
+    // `[1]` is not in the enum, so an unrestricted array variant would
+    // accept a value the original schema rejects.
+    let schema = json!({ "type": ["integer", "array", "string"], "enum": [1, [2, 3]] });
+    assert_eq!(
+        gemini_tool_parameters(&schema),
+        json!({
+            "anyOf": [
+                { "type": "integer", "enum": [1] },
+                { "type": "array", "enum": [[2, 3]] }
+            ]
+        })
+    );
+}
+
+#[test]
+fn an_enum_matching_no_listed_type_keeps_the_plain_variants() {
+    let schema = json!({ "type": ["array", "object"], "enum": [1] });
+    assert_eq!(
+        gemini_tool_parameters(&schema),
+        json!({ "anyOf": [{ "type": "array" }, { "type": "object" }] })
+    );
+}
+
+#[test]
+fn a_type_list_beside_any_of_narrows_the_alternatives() {
+    let schema = json!({
+        "type": ["string", "number", "null"],
+        "anyOf": [
+            { "type": "boolean" },
+            { "type": ["string", "boolean"], "minLength": 1 },
+            { "type": "integer" },
+            { "type": ["number", "null"] },
+            { "enum": ["a", 1, true] }
+        ]
+    });
+    assert_eq!(
+        gemini_tool_parameters(&schema),
+        json!({
+            "anyOf": [
+                { "type": "string", "minLength": 1 },
+                { "type": "integer" },
+                { "type": "number", "nullable": true },
+                { "anyOf": [
+                    { "type": "string", "enum": ["a"] },
+                    { "type": "number", "enum": [1] }
+                ], "nullable": true }
+            ]
+        })
+    );
+}
+
+#[test]
+fn an_integer_list_narrows_a_number_alternative() {
+    let schema = json!({
+        "type": ["integer", "string"],
+        "anyOf": [{ "type": "number", "minimum": 0 }]
+    });
+    assert_eq!(
+        gemini_tool_parameters(&schema),
+        json!({ "anyOf": [{ "type": "integer", "minimum": 0 }] })
     );
 }
