@@ -5,7 +5,7 @@
 //! * [`OciTransport::OpenAiCompat`] reuses the OpenAI Chat Completions
 //!   adapter against `/openai/v1` or `/20231130/actions/v1`, adding OCI auth
 //!   (a bearer API key, or an HTTP Signature applied through
-//!   [`RequestSigner`]).
+//!   [`RequestSigner`](crate::providers::RequestSigner)).
 //! * [`OciTransport::Native`] speaks `POST /20231130/actions/chat` with the
 //!   GENERIC or COHERE `chatRequest` shapes, including SSE streaming.
 //!
@@ -44,6 +44,7 @@ pub use principals::{
     OkeWorkloadIdentitySource,
 };
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -52,7 +53,6 @@ use serde_json::Value;
 use crate::model::{
     ChatModel, Modalities, ModelProfile, ModelRequest, ModelResponse, ModelStream, ProviderError,
 };
-use crate::providers::RequestSigner;
 use crate::{Error, Result};
 
 use auth::ResolvedAuth;
@@ -65,7 +65,7 @@ const CONNECT_TIMEOUT_SECS: u64 = 30;
 
 enum NativeAuth {
     Bearer(String),
-    Signed(OciRequestSigner),
+    Signed(Arc<OciRequestSigner>),
 }
 
 /// A chat model backed by OCI Generative AI's native chat API.
@@ -109,7 +109,9 @@ impl OciNativeModel {
     ) -> Self {
         let auth = match auth {
             ResolvedAuth::Bearer(key) => NativeAuth::Bearer(key),
-            ResolvedAuth::Signed(source) => NativeAuth::Signed(OciRequestSigner::new(source)),
+            ResolvedAuth::Signed(source) => {
+                NativeAuth::Signed(Arc::new(OciRequestSigner::new(source)))
+            }
         };
         let profile = ModelProfile {
             provider: Some(PROVIDER.to_string()),
@@ -180,7 +182,8 @@ impl OciNativeModel {
         }
     }
 
-    /// Builds the fully authenticated (bearer or signed) HTTP request.
+    /// Builds the HTTP request. A bearer key is attached here; a signature is
+    /// added by [`Self::authenticated`].
     fn prepare(&self, request: &ModelRequest, streaming: bool) -> Result<reqwest::Request> {
         let overridden;
         let request = match self.temperature_override {
@@ -228,18 +231,30 @@ impl OciNativeModel {
         if let (false, Some(timeout_ms)) = (streaming, request.timeout_ms) {
             builder = builder.timeout(Duration::from_millis(timeout_ms));
         }
-        let mut built = builder.build().map_err(|error| {
-            Error::Validation(format!("OCI request could not be built: {error}"))
-        })?;
-        if let NativeAuth::Signed(signer) = &self.auth {
-            signer.sign(&mut built)?;
+        builder
+            .build()
+            .map_err(|error| Error::Validation(format!("OCI request could not be built: {error}")))
+    }
+
+    /// Builds the fully authenticated (bearer or signed) HTTP request. Signing
+    /// may renew a principal token over HTTP, so it runs off the async worker.
+    async fn authenticated(
+        &self,
+        request: &ModelRequest,
+        streaming: bool,
+    ) -> Result<reqwest::Request> {
+        let built = self.prepare(request, streaming)?;
+        match &self.auth {
+            NativeAuth::Bearer(_) => Ok(built),
+            NativeAuth::Signed(signer) => {
+                crate::providers::sign_off_thread(signer.clone(), built).await
+            }
         }
-        Ok(built)
     }
 
     async fn post(&self, request: &ModelRequest, streaming: bool) -> Result<reqwest::Response> {
         crate::network_guard::ensure_network_models_allowed()?;
-        let built = self.prepare(request, streaming)?;
+        let built = self.authenticated(request, streaming).await?;
         tracing::debug!(
             target: "tinyinference::oci",
             streaming,

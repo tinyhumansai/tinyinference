@@ -219,11 +219,12 @@ fn native_bearer_request_carries_the_key_and_no_signature() {
     assert_eq!(request.headers()["accept"], "application/json");
 }
 
-#[test]
-fn native_signed_request_uses_signature_auth_and_digest() {
+#[tokio::test]
+async fn native_signed_request_uses_signature_auth_and_digest() {
     let model = native(signed(), OciApiFormat::Cohere);
     let request = model
-        .prepare(&ModelRequest::new(vec![Message::user("hi")]), true)
+        .authenticated(&ModelRequest::new(vec![Message::user("hi")]), true)
+        .await
         .unwrap();
     let authorization = request.headers()["authorization"].to_str().unwrap();
     assert!(authorization.starts_with("Signature version=\"1\",keyId=\"ST$tok\""));
@@ -233,6 +234,47 @@ fn native_signed_request_uses_signature_auth_and_digest() {
     let body: serde_json::Value =
         serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
     assert_eq!(body["chatRequest"]["apiFormat"], "COHERE");
+}
+
+/// A token source that answers only once another task on the runtime has run.
+#[derive(Debug)]
+struct WaitingSource {
+    ready: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl crate::providers::oci::OciTokenSource for WaitingSource {
+    fn fetch(&self) -> Result<crate::providers::oci::OciSessionMaterial> {
+        self.ready
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| Error::Model("the async worker was blocked while signing".into()))?;
+        Ok(crate::providers::oci::OciSessionMaterial {
+            token: "tok".into(),
+            private_key_pem: test_pkcs8_pem().into(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn native_signing_does_not_block_the_async_worker() {
+    let (ready, wait) = std::sync::mpsc::channel();
+    let source = WaitingSource {
+        ready: std::sync::Mutex::new(wait),
+    };
+    let model = native(
+        OciAuth::TokenSource(Arc::new(source)),
+        OciApiFormat::Generic,
+    );
+    // On this single-threaded runtime the task runs only if the credential
+    // fetch leaves the worker free.
+    tokio::spawn(async move { ready.send(()) });
+    let request = model
+        .authenticated(&ModelRequest::new(vec![Message::user("hi")]), false)
+        .await
+        .unwrap();
+    let authorization = request.headers()["authorization"].to_str().unwrap();
+    assert!(authorization.starts_with("Signature version=\"1\",keyId=\"ST$tok\""));
 }
 
 #[test]

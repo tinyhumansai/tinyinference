@@ -1827,8 +1827,7 @@ impl OpenAiModel {
                 let signed = request.map_err(|e| {
                     Error::Validation(format!("{what} to {url} could not be built: {e}"))
                 });
-                let mut request = signed?;
-                signer.sign(&mut request)?;
+                let request = crate::providers::sign_off_thread(signer.clone(), signed?).await?;
                 client.execute(request).await
             }
             None => builder.send().await,
