@@ -133,6 +133,32 @@ async fn fragments_before_the_id_are_emitted_under_the_real_id() {
 }
 
 #[tokio::test]
+async fn two_calls_with_late_ids_keep_their_own_arguments() {
+    let items = collect(vec![
+        "data: {\"message\":{\"toolCalls\":[{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"},{\"name\":\"get_time\",\"arguments\":\"{\\\"zone\\\":\"}]}}\n",
+        "data: {\"message\":{\"toolCalls\":[{\"id\":\"c1\",\"arguments\":\"\\\"Rome\\\"}\"},{\"id\":\"c2\",\"arguments\":\"\\\"CET\\\"}\"}]}}\n",
+        "data: {\"finishReason\":\"tool_calls\"}\n",
+    ])
+    .await;
+    assert_eq!(
+        tool_deltas(&items),
+        vec![("c1", "{\"city\":\"Rome\"}"), ("c2", "{\"zone\":\"CET\"}")]
+    );
+    let calls = &completed(&items).message.tool_calls;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        (calls[0].id.as_str(), calls[0].name.as_str()),
+        ("c1", "get_weather")
+    );
+    assert_eq!(calls[0].arguments, json!({"city": "Rome"}));
+    assert_eq!(
+        (calls[1].id.as_str(), calls[1].name.as_str()),
+        ("c2", "get_time")
+    );
+    assert_eq!(calls[1].arguments, json!({"zone": "CET"}));
+}
+
+#[tokio::test]
 async fn tool_call_without_any_id_is_flushed_at_the_finish_reason() {
     let items = collect(vec![
         "data: {\"message\":{\"toolCalls\":[{\"name\":\"get_weather\",\"arguments\":\"{\\\"ci\"}]}}\n",

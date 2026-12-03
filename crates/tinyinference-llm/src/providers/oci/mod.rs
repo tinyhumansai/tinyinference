@@ -203,7 +203,7 @@ impl OciNativeModel {
             &self.compartment_id,
             self.api_format,
             streaming,
-        );
+        )?;
         // Serialize first: the signature covers the exact bytes sent.
         let bytes = serde_json::to_vec(&body)?;
         let mut builder = self

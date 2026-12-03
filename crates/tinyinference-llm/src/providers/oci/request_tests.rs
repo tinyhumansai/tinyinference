@@ -45,6 +45,7 @@ fn details(
         format,
         stream,
     )
+    .unwrap()
 }
 
 #[test]
@@ -225,8 +226,8 @@ fn cohere_maps_message_history_preamble_and_tools() {
     assert_eq!(
         chat["tools"][0]["parameterDefinitions"],
         json!({
-            "city": {"type": "string", "isRequired": true, "description": "City name"},
-            "days": {"type": "integer", "isRequired": false}
+            "city": {"type": "str", "isRequired": true, "description": "City name"},
+            "days": {"type": "int", "isRequired": false}
         })
     );
 }
@@ -335,20 +336,104 @@ fn cohere_applies_tool_choice_to_the_tool_list() {
             .collect()
     };
     assert_eq!(names(&request), vec!["get_weather", "get_time"]);
-    request.tool_choice = ToolChoice::Required;
-    assert_eq!(names(&request), vec!["get_weather", "get_time"]);
-    request.tool_choice = ToolChoice::Tool("get_time".into());
-    assert_eq!(names(&request), vec!["get_time"]);
     request.tool_choice = ToolChoice::None;
     assert!(names(&request).is_empty());
 
-    // Tool results refer to the declared tools, so that turn keeps them.
+    // A turn that returns tool results keeps the declared tools.
+    request.tool_choice = ToolChoice::Auto;
     request.messages = vec![
         Message::user("weather?"),
         assistant_with_call(),
         Message::tool("call_1", "sunny"),
     ];
     assert_eq!(names(&request), vec!["get_weather", "get_time"]);
+}
+
+#[test]
+fn cohere_refuses_a_tool_choice_it_cannot_enforce() {
+    let refused = |request: &ModelRequest, streaming: bool| -> bool {
+        matches!(
+            chat_details(
+                request,
+                "cohere.command-r-plus-08-2024",
+                &OciServing::OnDemand,
+                "ocid1.compartment.x",
+                OciApiFormat::Cohere,
+                streaming,
+            ),
+            Err(crate::Error::Unsupported(_))
+        )
+    };
+    let mut request = ModelRequest::new(vec![Message::user("x")]);
+    request.tools = vec![weather_tool()];
+    for streaming in [false, true] {
+        request.tool_choice = ToolChoice::Required;
+        assert!(refused(&request, streaming));
+        request.tool_choice = ToolChoice::Tool("get_weather".into());
+        assert!(refused(&request, streaming));
+        request.tool_choice = ToolChoice::None;
+        assert!(!refused(&request, streaming));
+    }
+
+    // With tool results in the turn the tools must stay, so `None` cannot
+    // be enforced either.
+    request.messages = vec![
+        Message::user("weather?"),
+        assistant_with_call(),
+        Message::tool("call_1", "sunny"),
+    ];
+    for streaming in [false, true] {
+        assert!(refused(&request, streaming));
+    }
+
+    // The GENERIC format carries the policy, so nothing is refused there.
+    request.tool_choice = ToolChoice::Required;
+    let body = details(
+        &request,
+        &OciServing::OnDemand,
+        OciApiFormat::Generic,
+        false,
+    );
+    assert_eq!(body["chatRequest"]["toolChoice"]["type"], "REQUIRED");
+}
+
+#[test]
+fn cohere_parameter_types_use_python_names() {
+    let tool = ToolSchema::new(
+        "book",
+        "Book a table",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "guests": { "type": "integer" },
+                "budget": { "type": "number" },
+                "outdoor": { "type": "boolean" },
+                "dishes": { "type": "array" },
+                "contact": { "type": "object" },
+                "note": { "type": ["string", "null"] },
+                "floor": { "type": ["null", "integer"] },
+                "untyped": {}
+            }
+        }),
+    );
+    let mut request = ModelRequest::new(vec![Message::user("x")]);
+    request.tools = vec![tool];
+    let body = details(&request, &OciServing::OnDemand, OciApiFormat::Cohere, false);
+    let definitions = &body["chatRequest"]["tools"][0]["parameterDefinitions"];
+    for (name, expected) in [
+        ("name", "str"),
+        ("guests", "int"),
+        ("budget", "float"),
+        ("outdoor", "bool"),
+        ("dishes", "List"),
+        ("contact", "Dict"),
+        ("note", "str"),
+        ("floor", "int"),
+        ("untyped", "str"),
+    ] {
+        assert_eq!(definitions[name]["type"], expected, "{name}");
+    }
 }
 
 #[test]
@@ -364,7 +449,8 @@ fn generic_openai_models_send_max_completion_tokens() {
         "ocid1.compartment.x",
         OciApiFormat::Generic,
         false,
-    );
+    )
+    .unwrap();
     let chat = &body["chatRequest"];
     assert_eq!(chat["maxCompletionTokens"], 64);
     assert!(chat.get("maxTokens").is_none());

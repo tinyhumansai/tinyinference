@@ -11,11 +11,11 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
-use crate::Result;
 use crate::model::{
     ChatModel, DeferredHandle, DeferredStatus, InputModality, InputSource, ModelProfile,
     ModelRequest, ModelResponse, ModelStream,
 };
+use crate::{Error, Result};
 
 /// Whether `model_id` names a Google model in OCI's `<vendor>.<model>` scheme.
 pub(super) fn is_google_model(model_id: &str) -> bool {
@@ -35,47 +35,56 @@ pub(super) fn is_google_model(model_id: &str) -> bool {
 ///   the alternatives: each keeps only the types the list also allows.
 ///
 /// A schema no value satisfies (no alternative fits the type list, or no
-/// `enum` member has a listed type) has no faithful form here; its
-/// alternatives or variants are then left unrestricted.
+/// `enum` member has a listed type) has no faithful form here. It is refused
+/// with [`Error::Validation`] instead of being sent in a wider form that
+/// would accept values the original rejects.
 ///
 /// A schema with no list-valued `type` is returned unchanged.
-pub(super) fn gemini_tool_parameters(schema: &Value) -> Value {
+pub(super) fn gemini_tool_parameters(schema: &Value) -> Result<Value> {
     let mut out = schema.clone();
-    rewrite(&mut out, false);
-    out
+    rewrite(&mut out, false)?;
+    Ok(out)
 }
 
 /// Applies [`gemini_tool_parameters`] to every tool of `request` in place.
-pub(super) fn rewrite_request_tools(request: &mut ModelRequest) {
+pub(super) fn rewrite_request_tools(request: &mut ModelRequest) -> Result<()> {
     for tool in &mut request.tools {
-        tool.parameters = gemini_tool_parameters(&tool.parameters);
+        tool.parameters =
+            gemini_tool_parameters(&tool.parameters).map_err(|error| match error {
+                Error::Validation(reason) => {
+                    Error::Validation(format!("tool `{}`: {reason}", tool.name))
+                }
+                other => other,
+            })?;
     }
+    Ok(())
 }
 
 /// `in_properties` is true while `value` is a `properties` map, whose keys are
 /// field names (a field may itself be called `type`), not schema keywords.
-fn rewrite(value: &mut Value, in_properties: bool) {
+fn rewrite(value: &mut Value, in_properties: bool) -> Result<()> {
     match value {
         Value::Object(map) => {
             if !in_properties {
-                collapse_type_list(map);
+                collapse_type_list(map)?;
             }
             for (key, child) in map.iter_mut() {
-                rewrite(child, !in_properties && key == "properties");
+                rewrite(child, !in_properties && key == "properties")?;
             }
         }
         Value::Array(items) => {
             for item in items {
-                rewrite(item, false);
+                rewrite(item, false)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
-fn collapse_type_list(map: &mut Map<String, Value>) {
+fn collapse_type_list(map: &mut Map<String, Value>) -> Result<()> {
     let Some(Value::Array(listed)) = map.get("type") else {
-        return;
+        return Ok(());
     };
     let names: Vec<String> = listed
         .iter()
@@ -86,27 +95,32 @@ fn collapse_type_list(map: &mut Map<String, Value>) {
     concrete.dedup();
 
     match concrete.len() {
-        0 => {
-            map.insert("type".into(), json!("null"));
-            return;
-        }
-        1 => {
-            map.insert("type".into(), json!(concrete[0]));
-        }
-        _ if map.contains_key("anyOf") => {
-            // Gemini refuses `type` next to `anyOf`, so the list moves into
-            // the alternatives, which then also carry the nullability.
+        _ if map.contains_key("anyOf") && (nullable || !concrete.is_empty()) => {
+            // Gemini refuses `type` next to `anyOf`, whatever the length of
+            // the list, so the list moves into the alternatives, which then
+            // also carry the nullability.
             map.remove("type");
             if let Some(Value::Array(alternatives)) = map.get_mut("anyOf") {
                 let narrowed: Vec<Value> = alternatives
                     .iter()
                     .filter_map(|alternative| narrow_alternative(alternative, &concrete, nullable))
                     .collect();
-                if !narrowed.is_empty() {
-                    *alternatives = narrowed;
+                if narrowed.is_empty() {
+                    return Err(Error::Validation(format!(
+                        "schema cannot be sent to a Google model: no `anyOf` alternative \
+                         allows a type in {concrete:?}, so no value satisfies it"
+                    )));
                 }
+                *alternatives = narrowed;
             }
-            return;
+            return Ok(());
+        }
+        0 => {
+            map.insert("type".into(), json!("null"));
+            return Ok(());
+        }
+        1 => {
+            map.insert("type".into(), json!(concrete[0]));
         }
         _ => {
             // Gemini allows nothing but a description next to `anyOf`, so
@@ -124,32 +138,26 @@ fn collapse_type_list(map: &mut Map<String, Value>) {
             }
             // With an `enum`, a type none of its members has admits no
             // value, so it gets no variant.
-            let variants_for = |strict: bool| -> Vec<Value> {
-                concrete
-                    .iter()
-                    .filter_map(|name| {
-                        let mut variant = Map::new();
-                        variant.insert("type".into(), json!(name));
-                        for (key, value) in &taken {
-                            if key == "enum" {
-                                match enum_values_of(value, name) {
-                                    Some(values) => {
-                                        variant.insert(key.clone(), values);
-                                    }
-                                    None if strict => return None,
-                                    None => {}
-                                }
-                            } else if keyword_applies_to(key, name) {
-                                variant.insert(key.clone(), value.clone());
-                            }
+            let variants: Vec<Value> = concrete
+                .iter()
+                .filter_map(|name| {
+                    let mut variant = Map::new();
+                    variant.insert("type".into(), json!(name));
+                    for (key, value) in &taken {
+                        if key == "enum" {
+                            variant.insert(key.clone(), enum_values_of(value, name)?);
+                        } else if keyword_applies_to(key, name) {
+                            variant.insert(key.clone(), value.clone());
                         }
-                        Some(Value::Object(variant))
-                    })
-                    .collect()
-            };
-            let mut variants = variants_for(true);
+                    }
+                    Some(Value::Object(variant))
+                })
+                .collect();
             if variants.is_empty() {
-                variants = variants_for(false);
+                return Err(Error::Validation(format!(
+                    "schema cannot be sent to a Google model: no `enum` member has a \
+                     type in {concrete:?}, so no value satisfies it"
+                )));
             }
             map.insert("anyOf".into(), Value::Array(variants));
         }
@@ -157,6 +165,7 @@ fn collapse_type_list(map: &mut Map<String, Value>) {
     if nullable {
         map.insert("nullable".into(), json!(true));
     }
+    Ok(())
 }
 
 /// Restricts one `anyOf` alternative to the outer type list (`concrete`, plus
@@ -288,12 +297,12 @@ impl<State: Send + Sync, M: ChatModel<State>> ChatModel<State> for GeminiSchemaM
     }
 
     async fn invoke(&self, state: &State, mut request: ModelRequest) -> Result<ModelResponse> {
-        rewrite_request_tools(&mut request);
+        rewrite_request_tools(&mut request)?;
         self.inner.invoke(state, request).await
     }
 
     async fn stream(&self, state: &State, mut request: ModelRequest) -> Result<ModelStream> {
-        rewrite_request_tools(&mut request);
+        rewrite_request_tools(&mut request)?;
         self.inner.stream(state, request).await
     }
 

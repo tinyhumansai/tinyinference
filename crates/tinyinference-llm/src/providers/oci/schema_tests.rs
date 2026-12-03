@@ -23,7 +23,7 @@ fn optional_field_becomes_nullable_scalar() {
         "required": ["limit"]
     });
     assert_eq!(
-        gemini_tool_parameters(&schema),
+        gemini_tool_parameters(&schema).unwrap(),
         json!({
             "type": "object",
             "properties": {
@@ -43,7 +43,7 @@ fn several_types_become_any_of_with_their_own_keywords() {
         "description": "one or many"
     });
     assert_eq!(
-        gemini_tool_parameters(&schema),
+        gemini_tool_parameters(&schema).unwrap(),
         json!({
             "anyOf": [
                 { "type": "array", "items": { "type": "integer", "nullable": true } },
@@ -65,7 +65,7 @@ fn a_field_named_type_is_not_a_keyword() {
         "required": ["type"]
     });
     assert_eq!(
-        gemini_tool_parameters(&schema),
+        gemini_tool_parameters(&schema).unwrap(),
         json!({
             "type": "object",
             "properties": {
@@ -82,21 +82,67 @@ fn nested_alternatives_and_existing_any_of_are_handled() {
         "type": "object",
         "properties": {
             "value": {
-                "type": ["string", "number"],
+                "type": ["boolean", "number"],
                 "anyOf": [{ "type": ["boolean", "null"] }]
             }
         }
     });
     assert_eq!(
-        gemini_tool_parameters(&schema),
+        gemini_tool_parameters(&schema).unwrap(),
         json!({
             "type": "object",
             "properties": {
                 "value": {
-                    "anyOf": [{ "type": "boolean", "nullable": true }]
+                    "anyOf": [{ "type": "boolean" }]
                 }
             }
         })
+    );
+}
+
+fn refusal(schema: &serde_json::Value) -> String {
+    match gemini_tool_parameters(schema) {
+        Err(crate::Error::Validation(reason)) => reason,
+        other => panic!("expected a validation error, got {other:?}"),
+    }
+}
+
+#[test]
+fn any_of_with_no_alternative_in_the_type_list_is_refused() {
+    // `true` is rejected by the original (not a string or number), so the
+    // alternatives must not be sent on their own.
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "value": { "type": ["string", "number"], "anyOf": [{ "type": "boolean" }] }
+        }
+    });
+    assert!(refusal(&schema).contains("anyOf"));
+}
+
+#[test]
+fn a_single_type_list_beside_any_of_moves_into_the_alternatives() {
+    let schema = json!({
+        "type": ["string", "null"],
+        "anyOf": [{ "minLength": 1 }, { "pattern": "x" }]
+    });
+    assert_eq!(
+        gemini_tool_parameters(&schema).unwrap(),
+        json!({
+            "anyOf": [
+                { "type": "string", "nullable": true, "minLength": 1 },
+                { "type": "string", "nullable": true, "pattern": "x" }
+            ]
+        })
+    );
+}
+
+#[test]
+fn a_null_only_type_list_beside_any_of_moves_into_the_alternatives() {
+    let schema = json!({ "type": ["null"], "anyOf": [{ "type": ["string", "null"] }, {}] });
+    assert_eq!(
+        gemini_tool_parameters(&schema).unwrap(),
+        json!({ "anyOf": [{ "type": "null" }, { "type": "null" }] })
     );
 }
 
@@ -107,7 +153,7 @@ fn schema_without_type_lists_is_unchanged() {
         "properties": { "q": { "type": "string", "default": "x" } },
         "additionalProperties": false
     });
-    assert_eq!(gemini_tool_parameters(&schema), schema);
+    assert_eq!(gemini_tool_parameters(&schema).unwrap(), schema);
 }
 
 #[test]
@@ -122,7 +168,7 @@ fn keywords_beside_a_type_list_move_into_the_variant_they_constrain() {
         "description": "Complete step N, or several."
     });
     assert_eq!(
-        gemini_tool_parameters(&schema),
+        gemini_tool_parameters(&schema).unwrap(),
         json!({
             "anyOf": [
                 { "type": "integer", "minimum": 1, "enum": [1] },
@@ -139,7 +185,7 @@ fn a_type_with_no_enum_member_gets_no_variant() {
     // accept a value the original schema rejects.
     let schema = json!({ "type": ["integer", "array", "string"], "enum": [1, [2, 3]] });
     assert_eq!(
-        gemini_tool_parameters(&schema),
+        gemini_tool_parameters(&schema).unwrap(),
         json!({
             "anyOf": [
                 { "type": "integer", "enum": [1] },
@@ -150,12 +196,11 @@ fn a_type_with_no_enum_member_gets_no_variant() {
 }
 
 #[test]
-fn an_enum_matching_no_listed_type_keeps_the_plain_variants() {
+fn an_enum_matching_no_listed_type_is_refused() {
+    // The original accepts nothing; plain array and object variants would
+    // accept `[]`.
     let schema = json!({ "type": ["array", "object"], "enum": [1] });
-    assert_eq!(
-        gemini_tool_parameters(&schema),
-        json!({ "anyOf": [{ "type": "array" }, { "type": "object" }] })
-    );
+    assert!(refusal(&schema).contains("enum"));
 }
 
 #[test]
@@ -171,7 +216,7 @@ fn a_type_list_beside_any_of_narrows_the_alternatives() {
         ]
     });
     assert_eq!(
-        gemini_tool_parameters(&schema),
+        gemini_tool_parameters(&schema).unwrap(),
         json!({
             "anyOf": [
                 { "type": "string", "minLength": 1 },
@@ -193,7 +238,7 @@ fn an_integer_list_narrows_a_number_alternative() {
         "anyOf": [{ "type": "number", "minimum": 0 }]
     });
     assert_eq!(
-        gemini_tool_parameters(&schema),
+        gemini_tool_parameters(&schema).unwrap(),
         json!({ "anyOf": [{ "type": "integer", "minimum": 0 }] })
     );
 }

@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use super::config::{OciApiFormat, OciServing};
 use crate::message::{ContentBlock, Message};
 use crate::model::{ModelRequest, ReasoningEffort, ToolChoice};
+use crate::{Error, Result};
 
 /// Body keys the adapter owns; the same key in `provider_options` is dropped.
 const RESERVED_OPTIONS: &[&str] = &[
@@ -51,7 +52,7 @@ pub(super) fn chat_details(
     compartment_id: &str,
     format: OciApiFormat,
     streaming: bool,
-) -> Value {
+) -> Result<Value> {
     let model_id = request.model.as_deref().unwrap_or(default_model);
     let serving_mode = match serving {
         OciServing::OnDemand => json!({ "servingType": "ON_DEMAND", "modelId": model_id }),
@@ -60,8 +61,8 @@ pub(super) fn chat_details(
         }
     };
     let mut chat_request = match format {
-        OciApiFormat::Generic => generic_request(request, model_id),
-        OciApiFormat::Cohere => cohere_request(request),
+        OciApiFormat::Generic => generic_request(request, model_id)?,
+        OciApiFormat::Cohere => cohere_request(request)?,
     };
     if streaming {
         chat_request["isStream"] = Value::Bool(true);
@@ -82,11 +83,11 @@ pub(super) fn chat_details(
             object.insert(key.clone(), value.clone());
         }
     }
-    json!({
+    Ok(json!({
         "compartmentId": compartment_id,
         "servingMode": serving_mode,
         "chatRequest": chat_request,
-    })
+    }))
 }
 
 fn text_part(text: &str) -> Option<Value> {
@@ -139,7 +140,7 @@ fn rejects_sampling_parameters(model_id: &str) -> bool {
         .is_some_and(crate::providers::openai::is_reasoning_model)
 }
 
-fn generic_request(request: &ModelRequest, model_id: &str) -> Value {
+fn generic_request(request: &ModelRequest, model_id: &str) -> Result<Value> {
     let mut messages: Vec<Value> = Vec::new();
     for message in &request.messages {
         match message {
@@ -225,18 +226,25 @@ fn generic_request(request: &ModelRequest, model_id: &str) -> Value {
             .iter()
             .map(|tool| {
                 let parameters = if google {
-                    super::schema::gemini_tool_parameters(&tool.parameters)
+                    super::schema::gemini_tool_parameters(&tool.parameters).map_err(|error| {
+                        match error {
+                            Error::Validation(reason) => {
+                                Error::Validation(format!("tool `{}`: {reason}", tool.name))
+                            }
+                            other => other,
+                        }
+                    })?
                 } else {
                     tool.parameters.clone()
                 };
-                json!({
+                Ok(json!({
                     "type": "FUNCTION",
                     "name": tool.name,
                     "description": tool.description,
                     "parameters": parameters,
-                })
+                }))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         body.insert("tools".into(), Value::Array(tools));
         body.insert(
             "toolChoice".into(),
@@ -260,7 +268,31 @@ fn generic_request(request: &ModelRequest, model_id: &str) -> Value {
             }),
         );
     }
-    Value::Object(body)
+    Ok(Value::Object(body))
+}
+
+/// The Python type name Cohere expects for a JSON-schema `type`.
+///
+/// `parameterDefinitions[].type` takes Python names (`str`, `int`, ...), not
+/// JSON-schema ones. A nullable list such as `["integer", "null"]` maps by
+/// its first concrete type; anything unrecognised is sent as `str`.
+fn cohere_type(schema: &Value) -> &'static str {
+    let name = match schema.get("type") {
+        Some(Value::String(name)) => Some(name.as_str()),
+        Some(Value::Array(names)) => names
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|name| *name != "null"),
+        _ => None,
+    };
+    match name {
+        Some("integer") => "int",
+        Some("number") => "float",
+        Some("boolean") => "bool",
+        Some("array") => "List",
+        Some("object") => "Dict",
+        _ => "str",
+    }
 }
 
 /// Maps a JSON-schema `properties` object to Cohere `parameterDefinitions`.
@@ -275,7 +307,7 @@ fn cohere_tool(tool: &crate::tool::ToolSchema) -> Value {
     if let Some(properties) = tool.parameters.get("properties").and_then(Value::as_object) {
         for (name, schema) in properties {
             let mut definition = json!({
-                "type": schema.get("type").and_then(Value::as_str).unwrap_or("string"),
+                "type": cohere_type(schema),
                 "isRequired": required.contains(&name.as_str()),
             });
             if let Some(description) = schema.get("description").and_then(Value::as_str) {
@@ -291,7 +323,7 @@ fn cohere_tool(tool: &crate::tool::ToolSchema) -> Value {
     })
 }
 
-fn cohere_request(request: &ModelRequest) -> Value {
+fn cohere_request(request: &ModelRequest) -> Result<Value> {
     let mut preamble: Vec<String> = Vec::new();
     let mut history: Vec<Value> = Vec::new();
     let mut tool_results: Vec<Value> = Vec::new();
@@ -371,24 +403,36 @@ fn cohere_request(request: &ModelRequest) -> Value {
     if !preamble.is_empty() {
         body.insert("preambleOverride".into(), json!(preamble.join("\n\n")));
     }
-    let narrow = tool_results.is_empty();
-    if !tool_results.is_empty() {
+    let returns_results = !tool_results.is_empty();
+    if returns_results {
         body.insert("toolResults".into(), Value::Array(tool_results));
     }
-    // `CohereChatRequest` has no tool-choice field, so the policy is applied
-    // to the tool list: `None` withholds the tools and a named choice offers
-    // only that tool. `Required` cannot be forced and is sent like `Auto`.
-    // A turn that returns tool results keeps the full list, because those
-    // results refer to the declared tools.
-    let tools: Vec<Value> = match &request.tool_choice {
-        ToolChoice::None if narrow => Vec::new(),
-        ToolChoice::Tool(name) if narrow => request
-            .tools
-            .iter()
-            .filter(|tool| tool.name == *name)
-            .map(cohere_tool)
-            .collect(),
-        _ => request.tools.iter().map(cohere_tool).collect(),
+    // `CohereChatRequest` has no tool-choice field. `None` is enforced by
+    // withholding the tools. `Required` and a named tool promise a call that
+    // this format cannot force, and a turn that returns tool results must
+    // keep the declared tools, so `None` cannot be enforced there either:
+    // those are refused before anything is sent.
+    let tools: Vec<Value> = if request.tools.is_empty() {
+        Vec::new()
+    } else {
+        match &request.tool_choice {
+            ToolChoice::Auto => request.tools.iter().map(cohere_tool).collect(),
+            ToolChoice::None if !returns_results => Vec::new(),
+            ToolChoice::None => {
+                return Err(Error::Unsupported(
+                    "OCI COHERE chat has no tool-choice field, so `ToolChoice::None` cannot be \
+                     enforced on a turn that returns tool results"
+                        .to_string(),
+                ));
+            }
+            ToolChoice::Required | ToolChoice::Tool(_) => {
+                return Err(Error::Unsupported(
+                    "OCI COHERE chat has no tool-choice field, so a tool call cannot be \
+                     forced; use `ToolChoice::Auto`"
+                        .to_string(),
+                ));
+            }
+        }
     };
     if !tools.is_empty() {
         body.insert("tools".into(), Value::Array(tools));
@@ -405,7 +449,7 @@ fn cohere_request(request: &ModelRequest) -> Value {
     if !request.stop_sequences.is_empty() {
         body.insert("stopSequences".into(), json!(request.stop_sequences));
     }
-    Value::Object(body)
+    Ok(Value::Object(body))
 }
 
 #[cfg(test)]

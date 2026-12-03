@@ -52,16 +52,25 @@ struct Acc {
 impl Acc {
     fn delta_tool(&mut self, id: &str, name: &str, args: &str, slot_hint: usize) -> usize {
         let existing = if id.is_empty() {
-            // Continuation fragment: attach to the hinted slot, else the last.
-            // A fragment that arrives before any id opens a placeholder slot.
-            if self.calls.is_empty() {
+            // A fragment without an id belongs to the hinted slot (its
+            // position in the chunk's `toolCalls`). A slot not seen yet is
+            // opened as a placeholder, one per call, so two calls whose ids
+            // arrive late never share arguments.
+            while self.calls.len() <= slot_hint {
                 self.calls.push(CallAcc::default());
             }
-            slot_hint.min(self.calls.len() - 1)
+            slot_hint
         } else if let Some(position) = self.calls.iter().position(|call| call.id == id) {
             position
-        } else if let Some(position) = self.calls.iter().position(|call| call.id.is_empty()) {
-            // The id arrived after id-less fragments: adopt their slot.
+        } else if let Some(position) = self
+            .calls
+            .get(slot_hint)
+            .filter(|call| call.id.is_empty())
+            .map(|_| slot_hint)
+            .or_else(|| self.calls.iter().position(|call| call.id.is_empty()))
+        {
+            // The id arrived after id-less fragments: adopt their slot, the
+            // hinted one when it is still waiting for an id.
             self.calls[position].id = id.to_string();
             position
         } else {
