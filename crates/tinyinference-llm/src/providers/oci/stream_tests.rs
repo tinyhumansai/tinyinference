@@ -108,6 +108,97 @@ async fn tool_call_fragment_before_any_id_does_not_panic() {
     );
 }
 
+fn tool_deltas(items: &[ModelStreamItem]) -> Vec<(&str, &str)> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ModelStreamItem::ToolCallDelta(delta) => {
+                Some((delta.call_id.as_str(), delta.content.as_str()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn fragments_before_the_id_are_emitted_under_the_real_id() {
+    let items = collect(vec![
+        "data: {\"message\":{\"toolCalls\":[{\"name\":\"get_weather\",\"arguments\":\"{\\\"ci\"}]}}\n",
+        "data: {\"message\":{\"toolCalls\":[{\"id\":\"c1\",\"arguments\":\"ty\\\":\\\"Rome\\\"}\"}]}}\n",
+        "data: {\"finishReason\":\"tool_calls\"}\n",
+    ])
+    .await;
+    assert_eq!(tool_deltas(&items), vec![("c1", "{\"city\":\"Rome\"}")]);
+    assert_eq!(completed(&items).message.tool_calls[0].id, "c1");
+}
+
+#[tokio::test]
+async fn tool_call_without_any_id_is_flushed_at_the_finish_reason() {
+    let items = collect(vec![
+        "data: {\"message\":{\"toolCalls\":[{\"name\":\"get_weather\",\"arguments\":\"{\\\"ci\"}]}}\n",
+        "data: {\"message\":{\"toolCalls\":[{\"arguments\":\"ty\\\":\\\"Rome\\\"}\"}]}}\n",
+        "data: {\"finishReason\":\"tool_calls\"}\n",
+    ])
+    .await;
+    assert_eq!(tool_deltas(&items), vec![("", "{\"city\":\"Rome\"}")]);
+    assert_eq!(
+        completed(&items).message.tool_calls[0].arguments,
+        json!({"city": "Rome"})
+    );
+}
+
+#[tokio::test]
+async fn cumulative_tool_arguments_emit_only_the_new_suffix() {
+    let items = collect(vec![
+        "data: {\"message\":{\"toolCalls\":[{\"id\":\"c1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"ci\"}]}}\n",
+        "data: {\"message\":{\"toolCalls\":[{\"id\":\"c1\",\"arguments\":\"{\\\"city\\\":\\\"Rome\\\"}\"}]}}\n",
+        "data: {\"finishReason\":\"tool_calls\"}\n",
+    ])
+    .await;
+    assert_eq!(
+        tool_deltas(&items),
+        vec![("c1", "{\"ci"), ("c1", "ty\":\"Rome\"}")]
+    );
+    assert_eq!(
+        completed(&items).message.tool_calls[0].arguments,
+        json!({"city": "Rome"})
+    );
+}
+
+#[tokio::test]
+async fn cohere_tool_calls_arrive_whole_on_the_final_chunk() {
+    let items = collect(vec![
+        "data: {\"apiFormat\":\"COHERE\",\"text\":\"\",\"finishReason\":\"COMPLETE\",\"toolCalls\":[{\"name\":\"get_weather\",\"parameters\":{\"city\":\"Rome\"}}]}\n",
+    ])
+    .await;
+    assert_eq!(tool_deltas(&items), vec![("call_0", "{\"city\":\"Rome\"}")]);
+    assert_eq!(completed(&items).message.tool_calls[0].name, "get_weather");
+}
+
+#[tokio::test]
+async fn cohere_error_finish_is_a_provider_failure_with_partial() {
+    let items = collect(vec![
+        "data: {\"apiFormat\":\"COHERE\",\"text\":\"Hi \"}\n",
+        "data: {\"apiFormat\":\"COHERE\",\"finishReason\":\"ERROR\",\"errorMessage\":\"model overloaded\"}\n",
+        "data: [DONE]\n",
+    ])
+    .await;
+    match items.last() {
+        Some(ModelStreamItem::ProviderFailed(error)) => {
+            assert_eq!(error.message, "model overloaded");
+            assert_eq!(error.stop_reason.as_deref(), Some("ERROR"));
+            let partial = error.partial_message.as_ref().unwrap();
+            assert_eq!(partial.content, vec![ContentBlock::Text("Hi ".into())]);
+        }
+        other => panic!("expected failure, got {other:?}"),
+    }
+    assert!(
+        !items
+            .iter()
+            .any(|item| matches!(item, ModelStreamItem::Completed(_)))
+    );
+}
+
 #[tokio::test]
 async fn cohere_final_chunk_does_not_duplicate_text() {
     let items = collect(vec![

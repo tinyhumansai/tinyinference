@@ -36,6 +36,8 @@ struct CallAcc {
     id: String,
     name: String,
     arguments: String,
+    /// How many bytes of `arguments` have left as [`ToolDelta`] content.
+    emitted: usize,
 }
 
 #[derive(Debug, Default)]
@@ -67,6 +69,7 @@ impl Acc {
                 id: id.to_string(),
                 name: name.to_string(),
                 arguments: String::new(),
+                emitted: 0,
             });
             self.calls.len() - 1
         };
@@ -87,6 +90,27 @@ impl Acc {
         existing
     }
 
+    /// The arguments of `slot` not yet emitted, as a delta under the call's id.
+    ///
+    /// A call with no id yet yields `None` unless `flush` is set: its
+    /// fragments are held back and leave under the real id once it arrives,
+    /// so every delta of one call carries the same id. Only the unseen suffix
+    /// is returned, so a cumulative snapshot is never emitted twice.
+    fn tool_delta(&mut self, slot: usize, flush: bool) -> Option<ToolDelta> {
+        let call = &mut self.calls[slot];
+        if call.id.is_empty() && !flush {
+            return None;
+        }
+        let content = call.arguments[call.emitted..].to_string();
+        call.emitted = call.arguments.len();
+        Some(ToolDelta {
+            call_id: call.id.clone(),
+            content,
+            tool_name: Some(call.name.clone()),
+            content_index: Some(slot),
+        })
+    }
+
     fn ingest(&mut self, event: &Value, pending: &mut VecDeque<ModelStreamItem>) -> Result<()> {
         if event["message"].is_string() && event.get("code").is_some() {
             return Err(Error::Provider(Box::new(ProviderError {
@@ -102,6 +126,19 @@ impl Acc {
         let finishing = event["finishReason"].as_str().is_some();
         if let Some(reason) = event["finishReason"].as_str() {
             self.finish = Some(reason.to_string());
+        }
+        // COHERE reports a failed stream as `finishReason: "ERROR"` with the
+        // detail in `errorMessage`, not as a `code`/`message` event.
+        let error_message = event["errorMessage"].as_str().filter(|m| !m.is_empty());
+        if error_message.is_some() || event["finishReason"].as_str() == Some("ERROR") {
+            return Err(Error::Provider(Box::new(ProviderError {
+                provider: PROVIDER.to_string(),
+                message: error_message
+                    .unwrap_or("OCI stream finished with an error")
+                    .to_string(),
+                raw: Some(event.clone()),
+                ..ProviderError::default()
+            })));
         }
         if cohere {
             if !finishing && let Some(text) = event["text"].as_str().filter(|t| !t.is_empty()) {
@@ -124,12 +161,9 @@ impl Acc {
                     let id = format!("call_{index}");
                     let name = call["name"].as_str().unwrap_or_default();
                     let slot = self.delta_tool(&id, name, &arguments, index);
-                    pending.push_back(ModelStreamItem::ToolCallDelta(ToolDelta {
-                        call_id: id,
-                        content: arguments,
-                        tool_name: Some(name.to_string()),
-                        content_index: Some(slot),
-                    }));
+                    if let Some(delta) = self.tool_delta(slot, false) {
+                        pending.push_back(ModelStreamItem::ToolCallDelta(delta));
+                    }
                 }
             }
         } else {
@@ -163,13 +197,21 @@ impl Acc {
                 let name = call["name"].as_str().unwrap_or_default();
                 let args = call["arguments"].as_str().unwrap_or_default();
                 let slot = self.delta_tool(id, name, args, hint);
-                let resolved = &self.calls[slot];
-                pending.push_back(ModelStreamItem::ToolCallDelta(ToolDelta {
-                    call_id: resolved.id.clone(),
-                    content: args.to_string(),
-                    tool_name: Some(resolved.name.clone()),
-                    content_index: Some(slot),
-                }));
+                if let Some(delta) = self.tool_delta(slot, false) {
+                    pending.push_back(ModelStreamItem::ToolCallDelta(delta));
+                }
+            }
+        }
+        if finishing {
+            // A call whose id never arrived still reports what it buffered.
+            for slot in 0..self.calls.len() {
+                let call = &self.calls[slot];
+                if call.id.is_empty()
+                    && (call.emitted < call.arguments.len() || call.arguments.is_empty())
+                    && let Some(delta) = self.tool_delta(slot, true)
+                {
+                    pending.push_back(ModelStreamItem::ToolCallDelta(delta));
+                }
             }
         }
         if let Some(usage) = event.get("usage").filter(|value| value.is_object()) {
