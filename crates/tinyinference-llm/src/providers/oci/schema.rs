@@ -90,7 +90,13 @@ fn collapse_type_list(map: &mut Map<String, Value>) -> Result<()> {
         .iter()
         .filter_map(|entry| entry.as_str().map(str::to_string))
         .collect();
-    let nullable = names.iter().any(|name| name == "null");
+    // `null` in the type list only admits null when an `enum` beside it does
+    // not rule it out.
+    let enum_admits_null = map
+        .get("enum")
+        .and_then(Value::as_array)
+        .is_none_or(|members| members.iter().any(Value::is_null));
+    let nullable = names.iter().any(|name| name == "null") && enum_admits_null;
     let mut concrete: Vec<String> = names.into_iter().filter(|name| name != "null").collect();
     concrete.dedup();
 

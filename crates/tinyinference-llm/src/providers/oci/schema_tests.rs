@@ -69,7 +69,7 @@ fn a_field_named_type_is_not_a_keyword() {
         json!({
             "type": "object",
             "properties": {
-                "type": { "type": "string", "nullable": true, "enum": ["a", "b"] }
+                "type": { "type": "string", "enum": ["a", "b"] }
             },
             "required": ["type"]
         })
@@ -209,6 +209,30 @@ fn a_type_with_no_enum_member_gets_no_variant() {
 }
 
 #[test]
+fn an_enum_without_null_does_not_become_nullable() {
+    // The original rejects `null`: it is in the type list but not the enum.
+    let schema = json!({ "type": ["integer", "string", "null"], "enum": [1, "all"] });
+    assert_eq!(
+        gemini_tool_parameters(&schema).unwrap(),
+        json!({ "anyOf": [
+            { "type": "integer", "enum": [1] },
+            { "type": "string", "enum": ["all"] }
+        ] })
+    );
+    let schema = json!({ "type": ["string", "null"], "enum": ["a"] });
+    assert_eq!(
+        gemini_tool_parameters(&schema).unwrap(),
+        json!({ "type": "string", "enum": ["a"] })
+    );
+    // With `null` in the enum the value stays allowed.
+    let schema = json!({ "type": ["integer", "string", "null"], "enum": [1, "all", null] });
+    assert_eq!(
+        gemini_tool_parameters(&schema).unwrap()["nullable"],
+        json!(true)
+    );
+}
+
+#[test]
 fn an_enum_matching_no_listed_type_is_refused() {
     // The original accepts nothing; plain array and object variants would
     // accept `[]`.
@@ -238,7 +262,7 @@ fn a_type_list_beside_any_of_narrows_the_alternatives() {
                 { "anyOf": [
                     { "type": "string", "enum": ["a"] },
                     { "type": "number", "enum": [1] }
-                ], "nullable": true }
+                ] }
             ]
         })
     );
