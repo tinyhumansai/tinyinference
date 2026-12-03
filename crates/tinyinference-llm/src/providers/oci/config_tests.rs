@@ -255,6 +255,29 @@ fn native_requires_a_compartment_and_unsupported_auth_fails_to_build() {
 }
 
 #[test]
+fn native_cache_identity_separates_dedicated_endpoints() {
+    let identity = |serving: OciServing| {
+        let mut model = native(api_key(), OciApiFormat::Generic);
+        model.serving = serving;
+        ChatModel::<()>::cache_identity(&model).unwrap()
+    };
+    let dedicated = |id: &str| {
+        identity(OciServing::Dedicated {
+            endpoint_id: id.into(),
+        })
+    };
+    assert_eq!(
+        identity(OciServing::OnDemand),
+        "oci:http://127.0.0.1:1/20231130/actions/chat:openai.gpt-4o"
+    );
+    assert_ne!(dedicated("ocid1.endpoint.a"), dedicated("ocid1.endpoint.b"));
+    assert_ne!(
+        dedicated("ocid1.endpoint.a"),
+        identity(OciServing::OnDemand)
+    );
+}
+
+#[test]
 fn native_debug_does_not_leak_the_key() {
     let model = native(api_key(), OciApiFormat::Generic);
     assert!(!format!("{model:?}").contains("sk-test"));

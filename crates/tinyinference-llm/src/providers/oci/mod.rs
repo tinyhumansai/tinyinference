@@ -319,7 +319,12 @@ impl<State: Send + Sync> ChatModel<State> for OciNativeModel {
     }
 
     fn cache_identity(&self) -> Option<String> {
-        Some(format!("oci:{}:{}", self.url, self.model))
+        // A dedicated endpoint is the serving target, whatever the model id.
+        let target = match &self.serving {
+            OciServing::OnDemand => self.model.clone(),
+            OciServing::Dedicated { endpoint_id } => format!("endpoint:{endpoint_id}"),
+        };
+        Some(format!("oci:{}:{}", self.url, target))
     }
 
     async fn invoke(&self, _state: &State, request: ModelRequest) -> Result<ModelResponse> {
