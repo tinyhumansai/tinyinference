@@ -15,6 +15,7 @@
 //! | [`MockModel`] | Implemented — deterministic, no network |
 //! | [`openai`] (and OpenAI-compatible endpoints) | Implemented |
 //! | [`anthropic`] (Messages API, including prompt caching) | Implemented |
+//! | [`oci`] (OCI Generative AI: OpenAI-compatible and native chat) | Implemented |
 //!
 //! [`MockModel`] is always compiled and needs no network, keeping the default
 //! build offline and deterministic. The [`openai`] module is always compiled
@@ -45,6 +46,7 @@ mod types;
 // added behind their own Cargo feature.
 pub mod anthropic;
 pub mod http;
+pub mod oci;
 pub mod omission;
 pub mod openai;
 pub mod overrides;
@@ -58,6 +60,21 @@ use serde_json::Value;
 
 use crate::Error;
 use crate::Result;
+
+/// Runs [`RequestSigner::sign`] on the blocking thread pool and returns the
+/// signed request.
+///
+/// Signing is synchronous and may first renew a credential over HTTP (an OCI
+/// instance or workload principal does), which would otherwise stall the
+/// async worker sending the request.
+pub(crate) async fn sign_off_thread(
+    signer: std::sync::Arc<dyn RequestSigner>,
+    mut request: reqwest::Request,
+) -> Result<reqwest::Request> {
+    tokio::task::spawn_blocking(move || signer.sign(&mut request).map(|()| request))
+        .await
+        .map_err(|error| Error::Model(format!("request signing task failed: {error}")))?
+}
 
 /// Highest wire index a streaming adapter accepts for a content block or a
 /// tool-call slot. Providers number these densely from zero; this generous
