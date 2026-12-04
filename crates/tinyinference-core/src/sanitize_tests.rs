@@ -410,6 +410,13 @@ fn unlabelled_jwts_are_redacted() {
     assert!(!out.contains("eyJzdWIiOiJ4In0"), "{out}");
     assert!(!out.contains("c2lnbmF0dXJlX2J5dGVz"), "{out}");
     assert!(out.ends_with("*[REDACTED] expired"), "{out}");
+
+    let spaced = fixture(
+        "ey",
+        "JhbGciOiJIUzI1NiJ9.eyAic3ViIjoieCJ9.c2lnbmF0dXJlX2J5dGVz",
+    );
+    let out = scrub_credentials(&format!("session {spaced} expired"));
+    assert!(!out.contains("eyAic3ViIjoieCJ9"), "{out}");
 }
 
 #[test]
@@ -425,6 +432,9 @@ fn aws_secret_access_keys_are_redacted() {
         "aws_access_key_id = {id}\naws_secret_access_key = {secret}\n"
     ));
     assert!(!ini.contains("bPxRfiCYEXAMPLEKEY"), "{ini}");
+
+    let labelled = scrub_credentials(&format!("api_key={id} {secret}"));
+    assert!(!labelled.contains("bPxRfiCYEXAMPLEKEY"), "{labelled}");
 
     let env = scrub_credentials(&format!("AWS_SECRET_ACCESS_KEY={secret}"));
     assert!(!env.contains("bPxRfiCYEXAMPLEKEY"), "{env}");

@@ -240,9 +240,9 @@ static AWS_SECRET_KEY_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Unlabelled issued-token shapes: GitHub (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`,
-/// `github_pat_`), Slack (`xoxb-`, `xoxp-`, …) and three-part JWTs.
+/// `github_pat_`), Slack (`xoxb-`, `xoxp-`, …) and three-part JWTs (the payload may begin with whitespace inside the JSON).
 static TOKEN_SHAPE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}\b|github_pat_[A-Za-z0-9_]{22,}\b|xox[abposr]-[A-Za-z0-9\-]{10,}|eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})").unwrap()
+    Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}\b|github_pat_[A-Za-z0-9_]{22,}\b|xox[abposr]-[A-Za-z0-9\-]{10,}|eyJ[A-Za-z0-9_\-]{8,}\.e[A-Za-z0-9_\-]{9,}\.[A-Za-z0-9_\-]{8,})").unwrap()
 });
 
 /// Bare OpenAI-style secret keys — `sk-…` (incl. `sk-proj-…`) with a long token
@@ -310,6 +310,16 @@ fn redact_prefix(val: &str) -> &str {
 /// keys, GitHub and Slack tokens, JWTs, and space-separated `Bearer <token>`
 /// auth headers.
 pub fn scrub_credentials(input: &str) -> String {
+    let stage_aws_secret = AWS_SECRET_KEY_REGEX.replace_all(input, |caps: &regex::Captures<'_>| {
+        format!(
+            "{}{}*[REDACTED]{}",
+            &caps["lead"],
+            redact_prefix(&caps["secret"]),
+            &caps["end"]
+        )
+    });
+    let input = stage_aws_secret.as_ref();
+
     let stage_kv = SENSITIVE_KV_REGEX.replace_all(input, |caps: &regex::Captures<'_>| {
         let full_match = &caps[0];
         // `token == other` compares; it does not assign.
@@ -370,21 +380,10 @@ pub fn scrub_credentials(input: &str) -> String {
         )
     });
 
-    let stage_aws_secret =
-        AWS_SECRET_KEY_REGEX.replace_all(&stage_kv, |caps: &regex::Captures<'_>| {
-            format!(
-                "{}{}*[REDACTED]{}",
-                &caps["lead"],
-                redact_prefix(&caps["secret"]),
-                &caps["end"]
-            )
-        });
-
     // Bare AWS access-key IDs: keep the 4-char `AKIA`/`ASIA` prefix for context.
-    let stage_aws = AWS_ACCESS_KEY_REGEX
-        .replace_all(&stage_aws_secret, |caps: &regex::Captures<'_>| {
-            format!("{}*[REDACTED]", redact_prefix(&caps[1]))
-        });
+    let stage_aws = AWS_ACCESS_KEY_REGEX.replace_all(&stage_kv, |caps: &regex::Captures<'_>| {
+        format!("{}*[REDACTED]", redact_prefix(&caps[1]))
+    });
 
     let stage_tokens = TOKEN_SHAPE_REGEX.replace_all(&stage_aws, |caps: &regex::Captures<'_>| {
         format!("{}*[REDACTED]", redact_prefix(&caps[0]))
