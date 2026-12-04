@@ -112,7 +112,7 @@ pub fn scrub_secret_patterns(input: &str) -> String {
 /// `@ $ % # ~ ^`; `!`, `?`, `:`, `&` and `*` still end it (GraphQL `String!`,
 /// `Token::Bearer`, query strings, the redaction marker).
 static SENSITIVE_KV_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(?P<key>[a-z0-9_\-]*(?:token|api[_-]?key|password|secret|user[_-]?key|bearer|credential))(?:\\?["'])?[ \t]*(?P<op>:=|==|[:=])[ \t]*(?:"(?P<dq>(?:\\.|[^"\\])*)"|'(?P<sq>(?:\\.|[^'\\])*)'|\\"(?P<edq>(?:\\\\|[^"\\])*)\\"|(?P<bare>[a-zA-Z0-9_+./=\-$][a-zA-Z0-9_+./=\-@$%#~^]*))"#).unwrap()
+    Regex::new(r#"(?i)\b(?P<key>[a-z0-9_\-]*(?:token|api[_-]?key|secret[_-]?access[_-]?key|password|secret|user[_-]?key|bearer|credential))(?:\\?["'])?[ \t]*(?P<op>:=|==|[:=])[ \t]*(?:"(?P<dq>(?:\\.|[^"\\])*)"|'(?P<sq>(?:\\.|[^'\\])*)'|\\"(?P<edq>(?:\\\\|[^"\\])*)\\"|(?P<bare>[a-zA-Z0-9_+./=\-$][a-zA-Z0-9_+./=\-@$%#~^]*))"#).unwrap()
 });
 
 /// Value prefixes issued by credential providers. A labelled value starting
@@ -233,6 +233,18 @@ fn looks_like_secret(value: &str, quoted: bool, rest: &str, key: &str) -> bool {
 static AWS_ACCESS_KEY_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b((?:AKIA|ASIA)[0-9A-Z]{16})\b").unwrap());
 
+/// An AWS secret access key (40 base64 chars) on the same line as, and within
+/// 80 chars after, an access-key ID, as in a downloaded credentials CSV.
+static AWS_SECRET_KEY_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?P<lead>(?:AKIA|ASIA)[0-9A-Z]{16}\b[^\n]{0,80}?[^A-Za-z0-9/+=])(?P<secret>[A-Za-z0-9/+]{40})(?P<end>[^A-Za-z0-9/+=]|$)").unwrap()
+});
+
+/// Unlabelled issued-token shapes: GitHub (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`,
+/// `github_pat_`), Slack (`xoxb-`, `xoxp-`, …) and three-part JWTs.
+static TOKEN_SHAPE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}\b|github_pat_[A-Za-z0-9_]{22,}\b|xox[abposr]-[A-Za-z0-9\-]{10,}|eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})").unwrap()
+});
+
 /// Bare OpenAI-style secret keys — `sk-…` (incl. `sk-proj-…`) with a long token
 /// body. Not necessarily attached to a `key:` label in raw API responses.
 static OPENAI_KEY_REGEX: LazyLock<Regex> =
@@ -294,7 +306,8 @@ fn redact_prefix(val: &str) -> &str {
 ///
 /// Covers labelled key/value pairs plus bare secrets that show up unlabelled in
 /// env dumps, config reads and API responses: AWS access-key IDs (`AKIA…`/
-/// `ASIA…`), OpenAI-style `sk-…` keys, and space-separated `Bearer <token>`
+/// `ASIA…`) and the secret access key that follows one, OpenAI-style `sk-…`
+/// keys, GitHub and Slack tokens, JWTs, and space-separated `Bearer <token>`
 /// auth headers.
 pub fn scrub_credentials(input: &str) -> String {
     let stage_kv = SENSITIVE_KV_REGEX.replace_all(input, |caps: &regex::Captures<'_>| {
@@ -357,15 +370,31 @@ pub fn scrub_credentials(input: &str) -> String {
         )
     });
 
+    let stage_aws_secret =
+        AWS_SECRET_KEY_REGEX.replace_all(&stage_kv, |caps: &regex::Captures<'_>| {
+            format!(
+                "{}{}*[REDACTED]{}",
+                &caps["lead"],
+                redact_prefix(&caps["secret"]),
+                &caps["end"]
+            )
+        });
+
     // Bare AWS access-key IDs: keep the 4-char `AKIA`/`ASIA` prefix for context.
-    let stage_aws = AWS_ACCESS_KEY_REGEX.replace_all(&stage_kv, |caps: &regex::Captures<'_>| {
-        format!("{}*[REDACTED]", redact_prefix(&caps[1]))
+    let stage_aws = AWS_ACCESS_KEY_REGEX
+        .replace_all(&stage_aws_secret, |caps: &regex::Captures<'_>| {
+            format!("{}*[REDACTED]", redact_prefix(&caps[1]))
+        });
+
+    let stage_tokens = TOKEN_SHAPE_REGEX.replace_all(&stage_aws, |caps: &regex::Captures<'_>| {
+        format!("{}*[REDACTED]", redact_prefix(&caps[0]))
     });
 
     // Bare `sk-…` keys: keep the `sk-` scheme, redact the secret body.
-    let stage_openai = OPENAI_KEY_REGEX.replace_all(&stage_aws, |_caps: &regex::Captures<'_>| {
-        "sk-*[REDACTED]".to_string()
-    });
+    let stage_openai = OPENAI_KEY_REGEX
+        .replace_all(&stage_tokens, |_caps: &regex::Captures<'_>| {
+            "sk-*[REDACTED]".to_string()
+        });
 
     // Space-separated `Bearer <token>`: keep the scheme word, redact the token.
     let stage_authorization = AUTHORIZATION_REGEX

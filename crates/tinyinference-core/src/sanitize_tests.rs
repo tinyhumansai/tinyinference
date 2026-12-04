@@ -377,3 +377,62 @@ fn secret_in_escaped_json_is_redacted() {
     let out = scrub_credentials(input);
     assert!(!out.contains("hunter2secret"), "leaked: {out}");
 }
+
+#[test]
+fn unlabelled_github_tokens_are_redacted() {
+    let classic = fixture("gh", "p_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ");
+    let app = fixture("gh", "s_0123456789abcdefghijklmnopqrstuvwxyz");
+    let fine_grained = fixture("github", "_pat_11ABCDEFG0123456789_abcdefghijklmnop");
+    for token in [classic, app, fine_grained] {
+        let out = scrub_credentials(&format!("remote returned {token} in its log"));
+        assert!(!out.contains(&token[6..]), "{out}");
+        assert!(out.contains("*[REDACTED] in its log"), "{out}");
+    }
+}
+
+#[test]
+fn unlabelled_slack_tokens_are_redacted() {
+    for prefix in ["xoxb-", "xoxp-", "xoxa-", "xoxs-"] {
+        let token = fixture(prefix, "1234567890-0987654321-AbCdEfGhIjKl");
+        let out = scrub_credentials(&format!("posting with {token} now"));
+        assert!(!out.contains("AbCdEfGhIjKl"), "{out}");
+        assert!(out.contains("*[REDACTED] now"), "{out}");
+    }
+}
+
+#[test]
+fn unlabelled_jwts_are_redacted() {
+    let jwt = fixture(
+        "ey",
+        "JhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlX2J5dGVz",
+    );
+    let out = scrub_credentials(&format!("session {jwt} expired"));
+    assert!(!out.contains("eyJzdWIiOiJ4In0"), "{out}");
+    assert!(!out.contains("c2lnbmF0dXJlX2J5dGVz"), "{out}");
+    assert!(out.ends_with("*[REDACTED] expired"), "{out}");
+}
+
+#[test]
+fn aws_secret_access_keys_are_redacted() {
+    let id = fixture("AKIA", "IOSFODNN7EXAMPLE");
+    let secret = fixture("wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY");
+
+    let csv = scrub_credentials(&format!("Access key ID,Secret access key\n{id},{secret}\n"));
+    assert!(!csv.contains(&secret), "{csv}");
+    assert!(!csv.contains(&id), "{csv}");
+
+    let ini = scrub_credentials(&format!(
+        "aws_access_key_id = {id}\naws_secret_access_key = {secret}\n"
+    ));
+    assert!(!ini.contains("bPxRfiCYEXAMPLEKEY"), "{ini}");
+
+    let env = scrub_credentials(&format!("AWS_SECRET_ACCESS_KEY={secret}"));
+    assert!(!env.contains("bPxRfiCYEXAMPLEKEY"), "{env}");
+}
+
+#[test]
+fn ordinary_text_near_token_shapes_is_unchanged() {
+    assert_unchanged("the ghp_ prefix marks a classic GitHub token");
+    assert_unchanged("version eyJ.short.value and xoxb- alone");
+    assert_unchanged("commit 0123456789abcdef0123456789abcdef01234567 landed");
+}
