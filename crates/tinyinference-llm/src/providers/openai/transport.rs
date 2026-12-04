@@ -10,6 +10,7 @@ use crate::model::effective_temperature;
 use crate::providers::omission;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tinyinference_core::sanitize::redact_url;
 
 /// How the provider expects the API credential to be sent on each request.
 ///
@@ -165,7 +166,7 @@ impl std::fmt::Debug for OpenAiModel {
             .field("extra_header_names", &extra_header_names)
             .field("model", &self.model)
             .field("provider", &self.provider)
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url(&self.base_url))
             .field("profile", &self.profile)
             .field("responses_api_primary", &self.responses_api_primary)
             .finish_non_exhaustive()
@@ -1147,7 +1148,8 @@ impl OpenAiModel {
         let Some(kind) = self.local_runtime else {
             return Err(Error::Validation(format!(
                 "probe_local_profile is only meaningful for a local runtime; `{}` at {} is not one",
-                self.provider, self.base_url
+                self.provider,
+                redact_url(&self.base_url)
             )));
         };
         let root = kind.native_root(&self.base_url);
@@ -1227,7 +1229,7 @@ impl OpenAiModel {
         Err(Error::Validation(format!(
             "{} at {} does not serve model `{}`.{} Available: {}",
             self.provider,
-            self.base_url,
+            redact_url(&self.base_url),
             self.model,
             remediation,
             available.join(", ")
@@ -1250,10 +1252,13 @@ impl OpenAiModel {
             .await?
             .json(&body);
         crate::model::budget::before_physical_attempt()?;
-        let response = request
-            .send()
-            .await
-            .map_err(|error| Error::Model(format!("openai warm-up of {url} failed: {error}")))?;
+        let response = request.send().await.map_err(|error| {
+            Error::Model(format!(
+                "openai warm-up of {} failed: {}",
+                redact_url(&url),
+                error.without_url()
+            ))
+        })?;
         if !response.status().is_success() {
             return Err(Error::Model(format!(
                 "{} native context setup returned HTTP {}",
@@ -1783,7 +1788,7 @@ impl OpenAiModel {
         crate::model::budget::before_physical_attempt()?;
         let response = builder.send().await.map_err(|e| {
             let error = self.provider_error(
-                format!("{what} to {url} failed: {e}"),
+                format!("{what} to {} failed: {}", redact_url(url), e.without_url()),
                 None,
                 None,
                 None,

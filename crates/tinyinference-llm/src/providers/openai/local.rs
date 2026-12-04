@@ -37,6 +37,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::Error;
+use tinyinference_core::sanitize::redact_url;
 
 /// A local OpenAI-compatible model server.
 ///
@@ -365,6 +366,7 @@ pub(super) fn missing_model_remediation(
     if status != 404 {
         return None;
     }
+    let base_url = redact_url(base_url);
     let lower = body.to_ascii_lowercase();
     if !(lower.contains("model")
         && (lower.contains("not found") || lower.contains("does not exist")))
@@ -466,9 +468,11 @@ pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maps a probe transport failure onto the crate error with a grep-friendly
 /// message naming the endpoint.
-pub(super) fn probe_error(endpoint: &str, detail: impl std::fmt::Display) -> Error {
+pub(super) fn probe_error(endpoint: &str, detail: reqwest::Error) -> Error {
     Error::Model(format!(
-        "[openai] local probe of {endpoint} failed: {detail}"
+        "[openai] local probe of {} failed: {}",
+        redact_url(endpoint),
+        detail.without_url()
     ))
 }
 
