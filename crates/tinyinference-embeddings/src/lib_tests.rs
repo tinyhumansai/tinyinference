@@ -777,3 +777,23 @@ async fn empty_batch_reports_no_usage() {
     assert!(vectors.is_empty());
     assert!(usage.is_none());
 }
+
+#[tokio::test]
+async fn embedding_transport_failures_omit_endpoint_credentials() {
+    let openai = OpenAiEmbeddingModel::new("key")
+        .with_base_url("http://operator:hunter2@127.0.0.1:1/v1")
+        .embed(&["text".to_string()])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!openai.contains("hunter2"), "{openai}");
+    assert!(openai.contains("127.0.0.1:1"), "{openai}");
+
+    let cohere = CohereEmbeddingModel::new("key")
+        .with_base_url("http://operator:hunter2@127.0.0.1:1")
+        .embed(&["text".to_string()])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!cohere.contains("hunter2"), "{cohere}");
+}

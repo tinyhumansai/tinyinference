@@ -3753,3 +3753,43 @@ fn other_models_keep_their_requested_thinking_mode_and_wire_shape() {
     assert_eq!(value["reasoning_effort"], "high");
     assert!(value["messages"][1].get("reasoning_content").is_none());
 }
+
+#[tokio::test]
+async fn transport_failures_omit_endpoint_credentials() {
+    let model = OpenAiModel::compatible("key", "http://operator:hunter2@127.0.0.1:1/v1", "model");
+    let error = model
+        .invoke(&(), ModelRequest::new(vec![Message::user("hello")]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!error.contains("hunter2"), "{error}");
+    assert!(!error.contains("operator"), "{error}");
+    assert!(error.contains("127.0.0.1:1"), "{error}");
+
+    let listing = model.list_models().await.unwrap_err().to_string();
+    assert!(!listing.contains("hunter2"), "{listing}");
+}
+
+#[tokio::test]
+async fn local_probe_and_warm_up_failures_omit_endpoint_credentials() {
+    let model = OpenAiModel::ollama_at("http://operator:hunter2@127.0.0.1:1", "llama3.2").unwrap();
+    let probe = model.probe_local_profile().await.unwrap_err().to_string();
+    assert!(!probe.contains("hunter2"), "{probe}");
+    assert!(probe.contains("127.0.0.1:1"), "{probe}");
+
+    let warm_up = model.warm_up().await.unwrap_err().to_string();
+    assert!(!warm_up.contains("hunter2"), "{warm_up}");
+    assert!(warm_up.contains("127.0.0.1:1"), "{warm_up}");
+
+    let hosted = OpenAiModel::compatible("key", "http://operator:hunter2@127.0.0.1:1/v1", "m");
+    let not_local = hosted.probe_local_profile().await.unwrap_err().to_string();
+    assert!(!not_local.contains("hunter2"), "{not_local}");
+}
+
+#[test]
+fn debug_output_omits_endpoint_credentials() {
+    let model = OpenAiModel::compatible("key", "https://operator:hunter2@gateway.example/v1", "m");
+    let debug = format!("{model:?}");
+    assert!(!debug.contains("hunter2"), "{debug}");
+    assert!(debug.contains("gateway.example"), "{debug}");
+}

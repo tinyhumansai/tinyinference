@@ -268,3 +268,24 @@ fn tools_rejections_are_told_apart_from_tool_choice_rejections() {
     ));
     assert!(!mentions_tools_unsupported("rate limited"));
 }
+
+#[test]
+fn missing_model_remediation_omits_endpoint_credentials() {
+    for kind in [
+        LocalRuntimeKind::Ollama,
+        LocalRuntimeKind::LmStudio,
+        LocalRuntimeKind::Vllm,
+    ] {
+        let message = missing_model_remediation(
+            kind,
+            404,
+            "model not found",
+            "m",
+            "http://operator:hunter2@localhost:11434/v1",
+        )
+        .expect("a missing-model 404 is rewritten");
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(!message.contains("operator"), "{message}");
+        assert!(message.contains("localhost:11434"), "{message}");
+    }
+}
