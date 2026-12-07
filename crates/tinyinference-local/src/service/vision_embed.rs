@@ -143,9 +143,10 @@ impl LocalAiService {
 
         let body_model = body.model.clone();
         let response = self.http.post(&url).json(&body).send().await.map_err(|e| {
+            let e = e.without_url();
             tracing::warn!(
                 target: "local_ai::vision",
-                %url,
+                url = %redact_ollama_base_url(&url),
                 error = %e,
                 "[local_ai:vision] request send failed"
             );

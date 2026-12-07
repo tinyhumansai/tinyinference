@@ -3,7 +3,7 @@ use crate::model_requirements::{ContextEligibility, evaluate_context};
 use crate::models as model_ids;
 use crate::ollama::{
     OllamaModelShow, OllamaModelTag, OllamaShowRequest, OllamaShowResponse, OllamaTagsResponse,
-    ollama_base_url_from_override,
+    ollama_base_url_from_override, redact_ollama_base_url,
 };
 use crate::provider::{
     LocalAiProvider, ModelDiscoveryApi, model_discovery_api, provider_from_name,
@@ -300,9 +300,10 @@ impl LocalAiService {
             .send()
             .await
             .map_err(|e| {
+                let e = e.without_url();
                 tracing::warn!(
                     target: "local_ai::ollama_admin",
-                    %url,
+                    url = %redact_ollama_base_url(&url),
                     error = %e,
                     "[local_ai:ollama_admin] list_models: request send failed"
                 );
@@ -413,9 +414,10 @@ impl LocalAiService {
         {
             Ok(resp) => resp,
             Err(e) => {
+                let e = e.without_url();
                 tracing::debug!(
                     target: "local_ai::ollama_admin",
-                    %url, model, error = %e,
+                    url = %redact_ollama_base_url(&url), model, error = %e,
                     "[local_ai:ollama_admin] fetch_model_show: request failed"
                 );
                 return OllamaModelShow::default();
