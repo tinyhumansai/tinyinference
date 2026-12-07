@@ -51,6 +51,7 @@ impl LocalAiService {
             .send()
             .await
             .map_err(|e| {
+                let e = e.without_url();
                 tracing::debug!(
                     target: "local_ai::lm_studio",
                     url = %safe_url,
@@ -97,6 +98,7 @@ impl LocalAiService {
         }
 
         let body = response.text().await.map_err(|e| {
+            let e = e.without_url();
             tracing::debug!(
                 target: "local_ai::lm_studio",
                 url = %safe_url,
@@ -163,6 +165,7 @@ impl LocalAiService {
         {
             Ok(r) => r,
             Err(e) => {
+                let e = e.without_url();
                 tracing::debug!(
                     target: "local_ai::lm_studio",
                     url = %safe_fallback_url,
@@ -187,6 +190,7 @@ impl LocalAiService {
         let body = match response.text().await {
             Ok(b) => b,
             Err(e) => {
+                let e = e.without_url();
                 tracing::debug!(
                     target: "local_ai::lm_studio",
                     url = %safe_fallback_url,
