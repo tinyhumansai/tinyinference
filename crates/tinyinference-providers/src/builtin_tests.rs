@@ -4,6 +4,12 @@ use super::*;
 fn builtin_cloud_provider_defaults_cover_phase_one_presets() {
     for (slug, label, endpoint, auth_style) in [
         (
+            "greenpt-eu",
+            "GreenPT (EU)",
+            "https://api.greenpt.ai/v1",
+            BuiltinAuthStyle::Bearer,
+        ),
+        (
             "groq",
             "Groq",
             "https://api.groq.com/openai/v1",
@@ -176,6 +182,7 @@ fn nvidia_host_is_chat_completions_only_regardless_of_slug() {
     // Other chat-only built-in hosts too.
     for endpoint in [
         "https://api.deepseek.com/v1",
+        "https://api.greenpt.ai/v1",
         "https://api.groq.com/openai/v1",
         "https://api.mistral.ai/v1",
     ] {

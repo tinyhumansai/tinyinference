@@ -70,6 +70,12 @@ pub const BUILTIN_CLOUD_PROVIDERS: &[BuiltinCloudProvider] = &[
         auth_style: BuiltinAuthStyle::Bearer,
     },
     BuiltinCloudProvider {
+        slug: "greenpt-eu",
+        label: "GreenPT (EU)",
+        endpoint: "https://api.greenpt.ai/v1",
+        auth_style: BuiltinAuthStyle::Bearer,
+    },
+    BuiltinCloudProvider {
         slug: "groq",
         label: "Groq",
         endpoint: "https://api.groq.com/openai/v1",
