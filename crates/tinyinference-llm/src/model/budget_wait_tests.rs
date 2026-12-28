@@ -1,5 +1,6 @@
 use super::*;
 use futures::{FutureExt, poll};
+use std::pin::pin;
 use std::task::Poll;
 
 fn spend(amount: u64) -> Spend {
@@ -67,12 +68,12 @@ async fn settled_spend_and_zero_limits_refuse_without_waiting() {
     let budget = ledger(100);
     budget.reserve(spend(80)).unwrap().settle(spend(80));
     assert!(matches!(
-        poll!(Box::pin(budget.reserve_wait(spend(60))).as_mut()),
+        poll!(pin!(budget.reserve_wait(spend(60)))),
         Poll::Ready(Err(_))
     ));
     let zero = ledger(0);
     assert!(matches!(
-        poll!(Box::pin(zero.reserve_wait(Spend::default())).as_mut()),
+        poll!(pin!(zero.reserve_wait(Spend::default()))),
         Poll::Ready(Err(_))
     ));
 }
@@ -120,7 +121,7 @@ async fn woken_sibling_contenders_recheck_shared_parent_capacity_atomically() {
     let held = parent.reserve(spend(100)).unwrap();
     let a = parent.child(SpendLimits::default());
     let b = parent.child(SpendLimits::default());
-    let mut first = Box::pin(a.reserve_wait(spend(60)));
+    let mut first = pin!(a.reserve_wait(spend(60)));
     let mut second = Box::pin(b.reserve_wait(spend(60)));
     assert!(poll!(first.as_mut()).is_pending());
     assert!(poll!(second.as_mut()).is_pending());
@@ -212,9 +213,9 @@ async fn opt_in_models_run_affordable_calls_concurrently_and_wait_only_for_capac
         ledger.child(SpendLimits::default()),
         policy(),
     );
-    let mut first = Box::pin(model.invoke(&(), request()));
-    let mut second = Box::pin(model.invoke(&(), request()));
-    let mut third = Box::pin(model.invoke(&(), request()));
+    let mut first = pin!(model.invoke(&(), request()));
+    let mut second = pin!(model.invoke(&(), request()));
+    let mut third = pin!(model.invoke(&(), request()));
     assert!(poll!(first.as_mut()).is_pending());
     assert!(poll!(second.as_mut()).is_pending());
     assert!(poll!(third.as_mut()).is_pending());
@@ -238,7 +239,7 @@ async fn cancelled_paid_model_call_retains_charge_and_prevents_waiting_provider_
     let inner = Arc::new(GatedModel::default());
     let model = BudgetedModel::new(inner.clone(), ledger.clone(), policy());
     let mut paid = Box::pin(model.invoke(&(), request()));
-    let mut waiting = Box::pin(model.invoke(&(), request()));
+    let mut waiting = pin!(model.invoke(&(), request()));
     assert!(poll!(paid.as_mut()).is_pending());
     assert!(poll!(waiting.as_mut()).is_pending());
     assert_eq!(inner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -257,7 +258,7 @@ async fn cancelling_queued_model_admission_does_not_dispatch_or_charge_it() {
     let ledger = cost_ledger(100).wait_for_capacity();
     let inner = Arc::new(GatedModel::default());
     let model = BudgetedModel::new(inner.clone(), ledger.clone(), policy());
-    let mut paid = Box::pin(model.invoke(&(), request()));
+    let mut paid = pin!(model.invoke(&(), request()));
     let mut queued = Box::pin(model.invoke(&(), request()));
     assert!(poll!(paid.as_mut()).is_pending());
     assert!(poll!(queued.as_mut()).is_pending());
@@ -319,8 +320,8 @@ async fn before_dispatch_rechecks_after_wait_and_refunds_unspent_reservation() {
     let admitted = BudgetedModel::new(inner.clone(), ledger.clone(), policy());
     let refused = BudgetedModel::new(inner.clone(), ledger.clone(), policy())
         .before_dispatch(Arc::new(RefuseDispatch));
-    let mut first = Box::pin(admitted.invoke(&(), request()));
-    let mut waiting = Box::pin(refused.invoke(&(), request()));
+    let mut first = pin!(admitted.invoke(&(), request()));
+    let mut waiting = pin!(refused.invoke(&(), request()));
 
     assert!(poll!(first.as_mut()).is_pending());
     assert!(poll!(waiting.as_mut()).is_pending());
