@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{EmbeddingModel, EmbeddingUsage};
 use crate::{Error, Result};
+use tinyinference_core::sanitize::redact_url;
 use tinyinference_core::{MAX_RETRIES, backoff_ms_for_attempt};
 
 /// Default OpenAI embedding model id.
@@ -240,7 +241,11 @@ impl OpenAiEmbeddingModel {
                 request = request.header("Authorization", format!("Bearer {}", self.api_key));
             }
             let current = request.send().await.map_err(|e| {
-                Error::Embedding(format!("openai embeddings request to {url} failed: {e}"))
+                Error::Embedding(format!(
+                    "openai embeddings request to {} failed: {}",
+                    redact_url(&url),
+                    e.without_url()
+                ))
             })?;
             let retryable = matches!(current.status().as_u16(), 429 | 503);
             if retryable && attempt < MAX_RETRIES {

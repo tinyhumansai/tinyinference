@@ -5,6 +5,7 @@ use serde::Deserialize;
 
 use super::{EmbeddingModel, EmbeddingUsage};
 use crate::{Error, Result};
+use tinyinference_core::sanitize::redact_url;
 use tinyinference_core::{MAX_RETRIES, backoff_ms_for_attempt};
 
 /// Cohere API base URL.
@@ -169,7 +170,9 @@ impl CohereEmbeddingModel {
                 .await
                 .map_err(|error| {
                     Error::Embedding(format!(
-                        "Cohere embeddings request to {url} failed: {error}"
+                        "Cohere embeddings request to {} failed: {}",
+                        redact_url(&url),
+                        error.without_url()
                     ))
                 })?;
 

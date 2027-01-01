@@ -1376,3 +1376,17 @@ fn valid_native_image_audio_and_assistant_history_serialize_without_io() {
         r#"{"key":"value"}"#
     );
 }
+
+#[tokio::test]
+async fn unserved_model_error_omits_endpoint_credentials() {
+    let (base, server) = serve_sequence(vec![(
+        200,
+        json!({"object": "list", "data": [{"id": "other", "object": "model"}]}).to_string(),
+    )]);
+    let base = base.replace("http://", "http://operator:hunter2@");
+    let model = OpenAiModel::compatible("key", &base, "wanted");
+    let error = model.validate_model().await.unwrap_err().to_string();
+    server.join().unwrap();
+    assert!(!error.contains("hunter2"), "{error}");
+    assert!(error.contains("does not serve model `wanted`"), "{error}");
+}
